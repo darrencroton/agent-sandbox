@@ -1,0 +1,6 @@
+# Defect-finding rules only, at the width this code is written to; Python 3.9 is the floor.
+target-version = "py39"
+line-length = 120
+
+[lint]
+select = ["F", "E9", "B", "T10", "ASYNC", "PLE"]

@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""agent-sandbox: run an AI coding agent, or any command, inside an OS sandbox.
+
+    agent-sandbox [options] [--] [COMMAND [ARGS...]]   run COMMAND (default: $SHELL) sandboxed
+    agent-sandbox check                                 can this host sandbox?
+
+Everything is readable except credentials; only the workspace (a folder you
+choose, with everything beneath it), the agents' own state and a private
+/tmp are writable; network goes only to the domains allowed. The agents'
+configuration, skills and installed code stay read-only, and so do the
+hooks and config of every git repository in the workspace and each
+project's agent configuration, so nothing the agent does can run later
+outside the sandbox through them. A known agent (claude, codex, opencode)
+starts with its own approval prompts off: the sandbox is the boundary. See
+the README.
+
+Standard library only; Python 3.9 or newer. Linux uses sandbox_linux.py
+beside this file (bubblewrap, Landlock, seccomp); macOS uses `srt`
+(@anthropic-ai/sandbox-runtime).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+LINUX = sys.platform.startswith("linux")
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser() / "agent-sandbox" / "config.json"
+STATE = Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state").expanduser() / "agent-sandbox"
+
+# Per agent: the domains it needs; its writable state; the configuration and
+# installed code inside that state which stays read-only; the same for a
+# project (at the workspace and each repository's root); the API-key variables
+# it may read; and the arguments that turn its own approval prompts and
+# sandbox off, after the command or after the subcommand `auto_after` names.
+# A trailing `/` marks a directory. `loopback`: it needs local TCP. Each
+# applies when its command is on PATH, or as `agents` says.
+AGENTS: dict[str, dict[str, Any]] = {
+    "claude": {
+        "domains": ["api.anthropic.com", "platform.claude.com"],
+        "state": ["~/.claude/"],
+        "config": [
+            "~/.claude.json",
+            "~/.claude/settings.json",
+            "~/.claude/CLAUDE.md",
+            "~/.claude/*.sh",
+            "~/.claude/*.py",
+            "~/.claude/*.js",
+            "~/.claude/skills/",
+            "~/.claude/hooks/",
+            "~/.claude/plugins/",
+            "~/.claude/agents/",
+            "~/.claude/commands/",
+            "~/.claude/output-styles/",
+        ],
+        "project": [".claude/", ".mcp.json"],
+        "keys": ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"],
+        "auto": ["--permission-mode", "bypassPermissions", "--settings", '{"sandbox":{"enabled":false}}'],
+        "env": {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"},  # no telemetry, error reports or updates
+    },
+    "codex": {
+        "domains": ["chatgpt.com", "ab.chatgpt.com", "api.openai.com", "auth.openai.com"],
+        "state": ["~/.codex/"],
+        "config": [
+            "~/.codex/config.toml",
+            "~/.codex/AGENTS.md",
+            "~/.codex/AGENTS.override.md",
+            "~/.codex/hooks.json",
+            "~/.codex/rules/",
+            "~/.codex/skills/",
+            "~/.codex/plugins/",
+            "~/.codex/packages/",
+        ],
+        "project": [".codex/"],
+        "keys": ["OPENAI_API_KEY", "CODEX_API_KEY"],
+        "auto": ["--dangerously-bypass-approvals-and-sandbox"],
+        "env": {},
+    },
+    "opencode": {
+        "domains": ["opencode.ai", "models.dev"],
+        "state": ["~/.local/share/opencode/", "~/.local/state/opencode/"],
+        "config": [],
+        "project": [".opencode/", "opencode.json", "opencode.jsonc"],
+        "keys": [],
+        "hidden": ["~/.local/state/opencode/service.json"],  # the shared server's key: it runs outside
+        # A private server, not the shared background one outside; reached over loopback.
+        "auto": ["--standalone", "--auto"],
+        "auto_after": ["run"],
+        "loopback": True,
+        "env": {},
+    },
+}
+HIDDEN = [
+    "~/.ssh",
+    "~/.gnupg",
+    "~/.aws",
+    "~/.azure",
+    "~/.config/gcloud",
+    "~/.kube",
+    "~/.docker",
+    "~/.netrc",
+    "~/.git-credentials",
+    "~/.config/gh",
+    "~/.pypirc",
+]
+# Host services reached through a socket file, which Linux's Landlock cannot scope.
+HIDDEN_LINUX = ["/run/dbus", "/var/run/dbus", "/run/docker.sock", "/var/run/docker.sock", "/run/podman"]
+# Variables that look like credentials; withheld unless an agent's `keys` or `pass_env` names them.
+SECRET_ENV = re.compile(r"TOKEN|SECRET|PASSW|CREDENTIAL|_KEYS?$|^AWS_|^AZURE_|^GOOGLE_APPLICATION_", re.IGNORECASE)
+SCAN_DEPTH = 3  # workspace/a/b/c/.git
+CONFIG_KEYS = {
+    "workspace",
+    "agents",
+    "domains",
+    "writable",
+    "hidden",
+    "readable",
+    "pass_env",
+    "slurm",
+    "local_binding",
+}
+
+
+class Refusal(Exception):
+    """A configuration this tool will not run."""
+
+
+def _path(text: str) -> Path:
+    return Path(os.path.expanduser(os.path.expandvars(text)))
+
+
+def _under(path: Path | str, root: Path | str) -> bool:
+    path, root = str(path), str(root).rstrip("/")
+    return path == root or path.startswith(root + "/")
+
+
+def _within(path: Path | str, roots: list[Path]) -> bool:
+    return any(_under(path, root) for root in roots) or any(_under(os.path.realpath(path), root) for root in roots)
+
+
+def load_config(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    config = json.loads(path.read_text(encoding="utf-8"))
+    unknown = set(config) - CONFIG_KEYS
+    if unknown:
+        raise Refusal(f"{path}: unknown keys {', '.join(sorted(unknown))}")
+    for key in ("slurm", "local_binding"):
+        if key in config and not isinstance(config[key], bool):
+            raise Refusal(f"{path}: {key} must be true or false")
+    return config
+
+
+def choose_workspace(given: str | None, config: dict[str, Any]) -> tuple[Path, Path]:
+    """The workspace and the directory to start in: the current directory
+    when it lies in the workspace, else the workspace."""
+    cwd = Path.cwd().resolve()
+    workspace = _path(given or config.get("workspace") or str(cwd)).resolve()
+    if not workspace.is_dir():
+        raise Refusal(f"workspace {workspace} is not a directory")
+    if _under(Path.home().resolve(), workspace):
+        raise Refusal(f"workspace {workspace} holds your home directory: choose a folder inside it")
+    if _under(STATE.resolve(), workspace) or _under(workspace, STATE.resolve()):
+        raise Refusal(f"workspace {workspace} overlaps agent-sandbox's own state, {STATE}")
+    return workspace, (cwd if _under(cwd, workspace) else workspace)
+
+
+def protected(entries: list[str]) -> list[str]:
+    """Each entry, its real path, and the real path of every symbolic link
+    beneath it (a skills folder of links into checkouts): a read-only mount
+    does not reach through a link to where it points."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in entries:
+        path = entry.rstrip("/")
+        out += [path, os.path.realpath(path)]
+        for directory, dirs, files in os.walk(path, followlinks=True) if os.path.isdir(path) else ():
+            if os.path.realpath(directory) in seen:  # a linked cycle, or a folder already walked
+                dirs[:] = []
+                continue
+            seen.add(os.path.realpath(directory))
+            links = [os.path.join(directory, n) for n in dirs + files]
+            out += [os.path.realpath(link) for link in links if os.path.islink(link)]
+    return list(dict.fromkeys(out))
+
+
+def scan_workspace(workspace: Path, project: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """What to pin, protect and create in the workspace (to SCAN_DEPTH): each
+    repository's `.git` is bound on itself, so it cannot be renamed away; its
+    hooks, the hooks directory and every config file git reads from inside
+    the workspace (including includes) are read-only, as is a worktree's
+    `.git` file; and at the workspace and each repository's root, the
+    agents' project configuration. Returns (write, deny, missing to create)."""
+    write: list[str] = []
+    deny: list[str] = []
+    create: list[str] = []
+    roots = [str(workspace)]
+
+    def scan(directory: str, depth: int) -> None:
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name == ".git":
+                roots.append(directory)
+                if entry.is_dir(follow_symlinks=False):
+                    write.append(entry.path)
+                    deny.extend([f"{entry.path}/hooks", f"{entry.path}/config"])
+                else:
+                    deny.append(entry.path)
+            elif depth < SCAN_DEPTH and entry.is_dir(follow_symlinks=False) and not entry.name.startswith("."):
+                if entry.name not in ("node_modules", "__pycache__"):
+                    scan(entry.path, depth + 1)
+
+    scan(str(workspace), 0)
+    for root in dict.fromkeys(roots):
+        if root != str(workspace) or os.path.exists(os.path.join(root, ".git")):
+            files, hooks = _git_config(root)
+            deny += [f for f in files if _under(f, workspace)]
+            create += [f for f in files if _under(f, workspace) and not os.path.exists(f)]
+            if hooks and _under(hooks, workspace):
+                deny.append(hooks)
+                create += [] if os.path.exists(hooks) else [hooks + "/"]
+        for name in project:
+            path = os.path.join(root, name.rstrip("/"))
+            if os.path.lexists(path):
+                deny += protected([path])
+            elif name.endswith("/"):
+                deny.append(path)
+                create.append(path + "/")
+    return write, deny, create
+
+
+def _git_config(root: str) -> tuple[list[str], str | None]:
+    """The config files git reads for the repository at `root` (with any
+    include it names, present or not) and its `core.hooksPath`, resolved."""
+    git = shutil.which("git")
+    if not git:
+        return [], None
+    try:
+        result = subprocess.run(
+            [git, "-C", root, "config", "--list", "--show-origin", "-z"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return [], None
+    fields = result.stdout.split("\0")
+    files: list[str] = []
+    hooks = None
+    for origin, item in zip(fields[0::2], fields[1::2]):
+        if not origin.startswith("file:"):
+            continue
+        source = os.path.normpath(os.path.join(root, origin[5:]))
+        files.append(source)
+        key, _, value = item.partition("\n")
+        if key == "core.hookspath":
+            hooks = os.path.normpath(os.path.join(root, os.path.expanduser(value)))
+        elif key == "extensions.worktreeconfig" and value.lower() in ("true", "yes", "on", "1"):
+            if os.path.isdir(os.path.join(root, ".git")):
+                files.append(os.path.join(root, ".git", "config.worktree"))
+        elif re.fullmatch(r"include(if\..*)?\.path", key):
+            files.append(os.path.normpath(os.path.join(os.path.dirname(source), os.path.expanduser(value))))
+    return list(dict.fromkeys(files)), hooks
+
+
+def ensure_exists(entries: list[str], writable: list[Path]) -> None:
+    """On Linux a read-only mount needs its path to exist: make each missing
+    protected entry that a write grant would let the agent create, empty
+    (`{}` for JSON), so the agent cannot create it with content instead."""
+    roots = [os.path.realpath(w) for w in writable]
+    for entry in entries:
+        path = entry.rstrip("/")
+        parent = os.path.realpath(os.path.dirname(path))
+        if "*" in entry or os.path.lexists(path) or not os.path.isdir(parent):
+            continue
+        if not any(_under(parent, root) for root in roots):
+            continue
+        target = os.path.join(parent, os.path.basename(path))
+        if entry.endswith("/"):
+            os.mkdir(target)
+        else:
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            os.write(fd, b"{}\n" if target.endswith(".json") else b"")
+            os.close(fd)
+
+
+def active_agents(config: dict[str, Any]) -> list[str]:
+    names = config.get("agents")
+    if names is None:
+        return [name for name in AGENTS if shutil.which(name)]
+    unknown = [name for name in names if name not in AGENTS]
+    if unknown:
+        raise Refusal(f"unknown agents {', '.join(unknown)}; known: {', '.join(AGENTS)}")
+    return list(names)
+
+
+def build_policy(config: dict[str, Any], workspace: Path, agents: list[str], *, slurm: bool, private: list[Path]):
+    """The `srt` settings file for this session, and the protected entries
+    and state directories that must exist first."""
+    user_writable = [_path(p).resolve() for p in config.get("writable", [])]
+    readable = [str(_path(p)) for p in config.get("readable", [])]
+    slash = lambda e: str(_path(e)) + ("/" if e.endswith("/") else "")  # noqa: E731  expanded, kind kept
+    project = [name for agent in agents for name in AGENTS[agent]["project"]]
+    git_write, scanned_deny, create = scan_workspace(workspace, project)
+    write = [str(workspace), *git_write, *(str(p) for p in user_writable), *(str(p) for p in private)]
+    config_entries: list[str] = []
+    domains: list[str] = []
+    hidden = HIDDEN + (HIDDEN_LINUX if LINUX else []) + config.get("hidden", [])
+    for name in agents:
+        agent = AGENTS[name]
+        write += [str(_path(p.rstrip("/"))) for p in agent["state"]]
+        config_entries += [slash(e) for e in agent["config"]]
+        hidden += agent.get("hidden", [])
+        domains += agent["domains"]
+    domains += config.get("domains", [])
+    # A path the user made writable is no longer protected, and one made readable is no longer hidden.
+    deny = [p for p in protected(config_entries) + scanned_deny if not _within(p, user_writable)]
+    hidden = [p for p in (str(_path(h)) for h in hidden) if p not in readable]
+    create = [e for e in config_entries + create if not _within(e.rstrip("/"), user_writable)]
+    patterns = {e for e in config_entries if "*" in e}
+
+    def entries(paths: list[str]) -> list[Any]:
+        # Linux reads a string with * ? [ ] as a pattern; every concrete path is a literal there.
+        return [p if not LINUX or p in patterns else {"path": p} for p in dict.fromkeys(paths)]
+
+    policy: dict[str, Any] = {
+        "network": {
+            "allowedDomains": list(dict.fromkeys(domains)),
+            "deniedDomains": [],
+            "allowUnixSockets": [],
+            "allowLocalBinding": config.get("local_binding") is True,
+        },
+        "filesystem": {
+            "denyRead": entries(hidden),
+            "allowRead": entries(readable),
+            "allowWrite": entries(write),
+            "denyWrite": entries(deny),
+        },
+    }
+    if LINUX:
+        policy["slurm"] = slurm
+    else:
+        policy["allowPty"] = True
+    return policy, list(dict.fromkeys(create))
+
+
+def host_code(agents: list[str], command: list[str]) -> list[str]:
+    """What the host runs from outside: this command as invoked and as
+    installed, git (which it runs before the sandbox starts), and each
+    agent's command, as named and resolved."""
+    out = [os.path.abspath(sys.argv[0]), str(HERE)]
+    for name in [*agents, "git", *command[:1]]:
+        found = shutil.which(name)
+        out += [os.path.abspath(found), os.path.realpath(found)] if found else []
+    return out
+
+
+def command_line(command: list[str], agents: list[str], ask: bool) -> tuple[list[str], dict[str, str]]:
+    """COMMAND with a known agent's approval-off arguments, and the
+    environment every known agent wants."""
+    env: dict[str, str] = {}
+    for name in agents:
+        env.update(AGENTS[name]["env"])
+    if not command:
+        return [os.environ.get("SHELL") or "/bin/sh"], env
+    agent = AGENTS.get(os.path.basename(command[0]))
+    if agent and not ask:
+        at = 2 if command[1:2] and command[1] in agent.get("auto_after", ()) else 1
+        command = [*command[:at], *agent["auto"], *command[at:]]
+    return command, env
+
+
+def withheld_env(environ: dict[str, str], agents: list[str], config: dict[str, Any]) -> list[str]:
+    """Variables that look like credentials and no agent or `pass_env` names."""
+    allowed = {key for name in agents for key in AGENTS[name]["keys"]} | set(config.get("pass_env", []))
+    return [name for name in environ if SECRET_ENV.search(name) and name not in allowed]
+
+
+def local_binding(config: dict[str, Any], command: list[str]) -> bool:
+    """`local_binding` as configured; otherwise on for an agent that needs
+    loopback only where the sandbox has its own network (Linux with network
+    namespaces). Elsewhere local TCP also reaches the host's own services
+    and, on Linux, every TCP destination: that takes consent."""
+    if "local_binding" in config:
+        return config["local_binding"] is True
+    agent = AGENTS.get(os.path.basename(command[0])) if command else None
+    if not (agent and agent.get("loopback")):
+        return False
+    if LINUX:
+        sys.path.insert(0, str(HERE))
+        import sandbox_linux
+
+        if sandbox_linux.capability()[1]:
+            return True
+    reach = "every TCP destination, past the domain allowlist" if LINUX else "services listening on this computer"
+    raise Refusal(
+        f"{os.path.basename(command[0])} needs local TCP, which here also reaches {reach}: "
+        f'set "local_binding": true in {CONFIG} to accept that'
+    )
+
+
+def _prune(state: Path) -> None:
+    """Remove the policy files of sessions that have ended."""
+    for stale in state.glob(f"policy-{os.uname().nodename}-*.json"):  # this host's: another's pids are not ours
+        try:
+            os.kill(int(stale.stem.rsplit("-", 1)[1]), 0)
+        except ProcessLookupError:
+            stale.unlink(missing_ok=True)
+        except (ValueError, OSError):
+            pass
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="agent-sandbox",
+        description="Run an AI coding agent, or any command, inside an OS sandbox.",
+        usage="agent-sandbox [options] [--] [COMMAND [ARGS...]] | agent-sandbox check",
+    )
+    parser.add_argument("-w", "--workspace", help="the writable folder (default: config's, else the current one)")
+    parser.add_argument("-c", "--config", default=str(CONFIG), help=f"configuration file (default {CONFIG})")
+    parser.add_argument("--slurm", action="store_true", help="let the agent submit and manage Slurm jobs (Linux)")
+    parser.add_argument("--ask", action="store_true", help="keep the agent's own approval prompts")
+    parser.add_argument("--print-policy", action="store_true", help="print the sandbox policy and exit")
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="the command (default: your shell)")
+    args = parser.parse_args(argv)
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+
+    if command == ["check"]:
+        if not LINUX:
+            print(shutil.which("srt") or "srt not found: npm install -g @anthropic-ai/sandbox-runtime")
+            return 0 if shutil.which("srt") else 1
+        return os.spawnv(os.P_WAIT, sys.executable, [sys.executable, "-I", str(HERE / "sandbox_linux.py"), "check"])
+    try:
+        if not LINUX and sys.platform != "darwin":
+            raise Refusal("agent-sandbox runs on Linux and macOS only")
+        if not LINUX and not shutil.which("srt"):
+            raise Refusal("srt not found: npm install -g @anthropic-ai/sandbox-runtime")
+        config_path = Path(os.path.abspath(os.path.expanduser(args.config)))
+        config = load_config(config_path)
+        slurm = args.slurm or config.get("slurm") is True
+        if slurm and not LINUX:
+            raise Refusal("Slurm access is Linux-only")
+        workspace, start = choose_workspace(args.workspace, config)
+        writable = [_path(p).resolve() for p in config.get("writable", [])]
+        if not LINUX and any(re.search(r"[*?\[\]]", str(p)) for p in [workspace, *writable]):
+            raise Refusal("on macOS, the workspace and writable paths cannot contain * ? [ ]")
+        agents = active_agents(config)
+        state = STATE / hashlib.sha256(str(workspace).encode()).hexdigest()[:16]
+        # The session's own cache (nothing it downloads reaches the host's) and,
+        # on macOS, temp directory (srt keeps /tmp read-only; Linux gives a private one).
+        cache, tmp = state / "cache", state / "tmp"
+        private = [cache] + ([] if LINUX else [tmp])
+        config["local_binding"] = local_binding(config, command)
+        # Before anything runs (git scans the workspace): no write grant may reach what runs
+        # or configures sessions from outside. The agents' own homes hold their commands,
+        # kept read-only inside, but never this tool's configuration.
+        state_dirs = [_path(e.rstrip("/")) for name in agents for e in AGENTS[name]["state"]]
+        for code, roots in [(c, [workspace, *writable]) for c in host_code(agents, command)] + [
+            (c, [workspace, *writable, *state_dirs]) for c in (str(config_path), str(CONFIG))
+        ]:
+            if _within(code, roots):
+                raise Refusal(f"a write grant reaches {code}, which runs or configures sessions from outside")
+        policy, create = build_policy(config, workspace, agents, slurm=slurm, private=private)
+        if args.print_policy:
+            print(json.dumps(policy, indent=2))
+            return 0
+        for directory in (state, *private):
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for directory in (d for name in agents for d in AGENTS[name]["state"] if d.endswith("/")):
+            _path(directory).mkdir(parents=True, exist_ok=True)  # an agent's first session needs its home
+        if LINUX:
+            writable = [Path(e["path"] if isinstance(e, dict) else e) for e in policy["filesystem"]["allowWrite"]]
+            ensure_exists(create, writable)
+        _prune(state)
+        # One file per session (its pid survives the exec), so concurrent sessions cannot swap policies.
+        policy_file = state / f"policy-{os.uname().nodename}-{os.getpid()}.json"
+        policy_file.write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
+    except (Refusal, OSError, ValueError) as error:
+        print(f"agent-sandbox: {error}", file=sys.stderr)
+        return 2
+
+    command, env = command_line(command, agents, args.ask)
+    for name in withheld_env(dict(os.environ), agents, config):
+        del os.environ[name]
+    os.environ.update(env)
+    os.environ.update(AGENT_SANDBOX_WORKSPACE=str(workspace), XDG_CACHE_HOME=str(cache))
+    os.chdir(start)
+    if LINUX:
+        os.environ["AGENT_SANDBOX_LOG"] = str(state / "denied.log")
+        launcher = [sys.executable, "-I", str(HERE / "sandbox_linux.py"), "run", "-s", str(policy_file), "--"]
+        log = f"; denied connections are logged to {state}/denied.log"
+    else:
+        os.environ.update(TMPDIR=str(tmp), CLAUDE_CODE_TMPDIR=str(tmp), TMPPREFIX=f"{tmp}/zsh")
+        if Path("/etc/ssl/cert.pem").exists():  # some agents verify TLS through trustd, which the sandbox blocks
+            os.environ["SSL_CERT_FILE"] = "/etc/ssl/cert.pem"
+        launcher = [shutil.which("srt") or "srt", "-s", str(policy_file), "--"]
+        log = ""
+    print(f"agent-sandbox: workspace {workspace}{log}", file=sys.stderr)
+    os.execv(launcher[0], [*launcher, *command])
+    return 0  # not reached
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

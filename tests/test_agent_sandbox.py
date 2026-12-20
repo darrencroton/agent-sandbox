@@ -1,0 +1,149 @@
+"""The front end, `agent-sandbox`: the policy it builds and the command it runs."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+_SCRIPT = Path(__file__).resolve().parents[1] / "agent-sandbox"
+_loader = importlib.machinery.SourceFileLoader("agent_sandbox", str(_SCRIPT))
+_spec = importlib.util.spec_from_loader("agent_sandbox", _loader)
+asb = importlib.util.module_from_spec(_spec)
+_loader.exec_module(asb)
+sys.path.insert(0, str(_SCRIPT.parent))
+import sandbox_linux  # noqa: E402
+
+
+class FakeHome(unittest.TestCase):
+    """A home with an agent's configuration, a skills folder of links into a
+    checkout, and a workspace holding a git repository."""
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.home = self.root / "home"
+        self.checkout = self.root / "checkout" / "skills" / "review"
+        self.checkout.mkdir(parents=True)
+        (self.home / ".claude" / "skills").mkdir(parents=True)
+        (self.home / ".claude" / "skills" / "review").symlink_to(self.checkout)
+        (self.home / ".claude" / "settings.json").write_text("{}")
+        self.workspace = self.home / "work"
+        self.workspace.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.workspace / "repo")], check=True)
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def policy(self, config: dict | None = None) -> dict:
+        policy, self.create = asb.build_policy(config or {}, self.workspace, ["claude"], slurm=False, private=[])
+        literal = lambda entries: [e["path"] if isinstance(e, dict) else e for e in entries]  # noqa: E731
+        return {key: literal(entries) for key, entries in policy["filesystem"].items()}
+
+
+class TestPolicy(FakeHome):
+    def test_the_workspace_and_agent_state_are_writable_and_configuration_is_not(self) -> None:
+        fs = self.policy()
+        home = str(self.home)
+        self.assertIn(str(self.workspace), fs["allowWrite"])
+        self.assertIn(f"{home}/.claude", fs["allowWrite"])
+        for path in (f"{home}/.claude/settings.json", f"{home}/.claude/skills", str(self.checkout)):
+            self.assertIn(path, fs["denyWrite"])
+        self.assertIn(f"{home}/.ssh", fs["denyRead"])
+
+    def test_a_repositorys_git_dir_is_pinned_and_its_hooks_and_config_read_only(self) -> None:
+        fs = self.policy()
+        git = self.workspace / "repo" / ".git"
+        self.assertIn(str(git), fs["allowWrite"])
+        self.assertIn(f"{git}/hooks", fs["denyWrite"])
+        self.assertIn(f"{git}/config", fs["denyWrite"])
+
+    def test_where_git_reads_hooks_and_config_and_project_agent_settings_are_read_only(self) -> None:
+        repo = self.workspace / "repo"
+        for key, value in (("core.hooksPath", ".githooks"), ("include.path", "../../local.cfg")):
+            subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
+        (repo / ".claude").mkdir()
+        (repo / ".claude" / "settings.local.json").write_text("{}")
+        fs = self.policy()
+        for path in (repo / ".githooks", self.workspace / "local.cfg", repo / ".claude"):
+            self.assertIn(str(path), fs["denyWrite"])
+        # Missing ones are made first, so the agent cannot create them with content.
+        self.assertIn(f"{repo}/.githooks/", self.create)
+        self.assertIn(str(self.workspace / "local.cfg"), self.create)
+
+    def test_links_anywhere_in_a_protected_folder_protect_their_targets(self) -> None:
+        nested = self.home / ".claude" / "hooks" / "team"
+        nested.mkdir(parents=True)
+        target = self.workspace / "start.sh"
+        target.write_text("")
+        (nested / "start.sh").symlink_to(target)
+        self.assertIn(str(target), self.policy()["denyWrite"])
+
+    def test_credential_variables_are_withheld_unless_an_agent_or_the_user_needs_them(self) -> None:
+        environ = {"AWS_SECRET_ACCESS_KEY": "x", "GITHUB_TOKEN": "x", "ANTHROPIC_API_KEY": "x", "HOME": "/h"}
+        withheld = asb.withheld_env(environ, ["claude"], {"pass_env": ["GITHUB_TOKEN"]})
+        self.assertEqual(withheld, ["AWS_SECRET_ACCESS_KEY"])
+
+    def test_writable_lifts_protection_and_readable_unhides(self) -> None:
+        fs = self.policy({"writable": [str(self.home / ".claude" / "skills")], "readable": ["~/.ssh"]})
+        self.assertNotIn(f"{self.home}/.claude/skills", fs["denyWrite"])
+        self.assertIn(f"{self.home}/.claude/settings.json", fs["denyWrite"])
+        self.assertNotIn(f"{self.home}/.ssh", fs["denyRead"])
+
+    def test_missing_configuration_in_a_write_grant_is_made_empty(self) -> None:
+        claude = self.home / ".claude"
+        asb.ensure_exists([f"{claude}/agents/", f"{claude}/x.json", f"{claude}/CLAUDE.md"], [claude])
+        self.assertTrue((claude / "agents").is_dir())
+        self.assertEqual((claude / "x.json").read_text(), "{}\n")
+        self.assertEqual((claude / "CLAUDE.md").read_text(), "")
+
+
+class TestWorkspace(FakeHome):
+    def test_home_and_its_ancestors_are_refused(self) -> None:
+        for workspace in (self.home, self.root):
+            with self.subTest(workspace=workspace), self.assertRaises(asb.Refusal):
+                asb.choose_workspace(str(workspace), {})
+
+    def test_the_session_starts_in_the_workspace_unless_already_inside_it(self) -> None:
+        inside = self.workspace / "repo"
+        with mock.patch.object(Path, "cwd", return_value=inside):
+            self.assertEqual(asb.choose_workspace(str(self.workspace), {}), (self.workspace, inside))
+        with mock.patch.object(Path, "cwd", return_value=self.root):
+            self.assertEqual(asb.choose_workspace(str(self.workspace), {}), (self.workspace, self.workspace))
+
+
+class TestCommand(unittest.TestCase):
+    def test_a_known_agent_starts_with_its_approvals_off(self) -> None:
+        cases = {
+            ("claude", "-p", "x"): ["claude", "--permission-mode", "bypassPermissions"],
+            ("codex", "exec", "x"): ["codex", "--dangerously-bypass-approvals-and-sandbox", "exec"],
+            ("opencode", "run", "x"): ["opencode", "run", "--standalone", "--auto", "x"],
+            ("opencode",): ["opencode", "--standalone", "--auto"],
+        }
+        for command, prefix in cases.items():
+            with self.subTest(command=command):
+                built, _env = asb.command_line(list(command), [], ask=False)
+                self.assertEqual(built[: len(prefix)], prefix)
+        self.assertEqual(asb.command_line(["claude", "-p", "x"], [], ask=True)[0], ["claude", "-p", "x"])
+        self.assertEqual(asb.command_line(["make"], [], ask=False)[0], ["make"])
+
+    def test_loopback_takes_consent_unless_the_sandbox_has_its_own_network(self) -> None:
+        with mock.patch.object(sandbox_linux, "capability", return_value=("", False)):
+            with self.assertRaises(asb.Refusal):
+                asb.local_binding({}, ["opencode"])
+            self.assertTrue(asb.local_binding({"local_binding": True}, ["opencode"]))
+        if asb.LINUX:
+            with mock.patch.object(sandbox_linux, "capability", return_value=("", True)):
+                self.assertTrue(asb.local_binding({}, ["opencode"]))
+        self.assertFalse(asb.local_binding({}, ["claude"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
