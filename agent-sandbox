@@ -29,6 +29,7 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -127,6 +128,7 @@ HIDDEN_LINUX = ["/run/dbus", "/var/run/dbus", "/run/docker.sock", "/var/run/dock
 # Variables that look like credentials; withheld unless an agent's `keys` or `pass_env` names them.
 SECRET_ENV = re.compile(r"TOKEN|SECRET|PASSW|CREDENTIAL|_KEYS?$|^AWS_|^AZURE_|^GOOGLE_APPLICATION_", re.IGNORECASE)
 SCAN_DEPTH = 3  # workspace/a/b/c/.git
+SOCKET_DIR_OWNER = "workspace"  # in the macOS tmux socket folder: whose it is
 LOCAL_PORTS = 8  # set aside for OpenCode's servers, one each (Linux without network namespaces)
 CONFIG_KEYS = {
     "workspace",
@@ -208,6 +210,38 @@ def protected(entries: list[str]) -> list[str]:
             seen.add(os.path.realpath(directory))
             links = [os.path.join(directory, n) for n in dirs + files]
             out += [os.path.realpath(link) for link in links if os.path.islink(link)]
+    return list(dict.fromkeys(out))
+
+
+def carve_out(deny: list[str], writable: list[Path], grants: list[str]) -> list[str]:
+    """macOS: protect a folder that holds a writable path entry by entry,
+    every entry but the way down to the writable path, instead of whole.
+
+    `srt`'s denyWrite wins over a nested allowWrite, where Linux mounts the
+    nested write grant over the protection; this gives macOS the Linux
+    result (a toolkit's ledger folder writable, its code not). A folder on
+    the way down that another write grant covers (is or lies inside) stays
+    protected whole, and the path inside it read-only, as before: opened,
+    a new entry beside the way down (a new skill, say) would be writable."""
+    targets = [str(w) for w in writable]
+    others = [Path(os.path.realpath(g)) for g in grants if g not in targets]
+
+    def protect(folder: str, inner: list[str]) -> list[str]:
+        if not inner or not os.path.isdir(folder) or os.path.islink(folder) or _within(folder, others):
+            return [folder]
+        out = []
+        for name in sorted(os.listdir(folder)):
+            child = os.path.join(folder, name)
+            if child not in inner:
+                out += protect(child, [w for w in inner if _under(w, child)])
+        return out
+
+    out: list[str] = []
+    for entry in deny:
+        folder = entry.rstrip("/")
+        inner = [w for w in targets if _under(w, folder) and w != folder]
+        opened = protect(folder, inner) if inner else [folder]
+        out += [entry] if opened == [folder] else opened
     return list(dict.fromkeys(out))
 
 
@@ -392,6 +426,8 @@ def build_policy(config: dict[str, Any], workspace: Path, agents: list[str], *, 
     domains += config.get("domains", [])
     # A path the user made writable is no longer protected, and one made readable is no longer hidden.
     deny = [p for p in protected(config_entries) + scanned_deny if not _within(p, user_writable)]
+    if not LINUX:  # one inside protected configuration is writable, the rest not, as on Linux
+        deny = carve_out(deny, user_writable, write)
     hidden = [p for p in (str(_path(h)) for h in hidden) if p not in readable]
     patterns = {e for e in config_entries if "*" in e}
     create = [e for e in config_entries + create if e not in patterns and not _within(e.rstrip("/"), user_writable)]
@@ -529,6 +565,58 @@ def set_aside(count: int = LOCAL_PORTS) -> list[int]:
             probe.close()
 
 
+def tmux_socket_dir(state_id: str) -> Path:
+    """The macOS session's private tmux socket folder: tmux servers started
+    inside (a project-manager run's seats, say) listen here, and here alone a
+    sandboxed process may bind or connect to a Unix socket.
+
+    One per workspace, so a later session in the same workspace reaches the
+    servers an earlier one started. Short, because a socket's path must fit
+    in 103 bytes and tmux appends `/tmux-<uid>/<name>` after resolving this
+    folder: /private/tmp/asbxxxxxx and the longest uid (10 digits) leave 64
+    characters for the server's name, the project-manager toolkit's limit.
+    """
+    return Path(os.path.realpath("/tmp")) / f"asb{state_id[:6]}"
+
+
+def claim_socket_dir(path: Path, workspace: Path) -> None:
+    """Make the tmux socket folder private (`make_private_dir`) and mark it as
+    `workspace`'s, refusing one another workspace marked: its short name
+    could, rarely, be another workspace's too, whose servers this session
+    must not drive."""
+    make_private_dir(path)
+    owner = path / SOCKET_DIR_OWNER
+    if not owner.exists():  # published whole, by a link that fails if another launch published first
+        draft = path / f"{SOCKET_DIR_OWNER}.{os.getpid()}"
+        draft.write_text(f"{workspace}\n", encoding="utf-8")
+        try:
+            os.link(draft, owner)
+        except FileExistsError:
+            pass
+        finally:
+            draft.unlink()
+    marked = owner.read_text(encoding="utf-8").strip()
+    if marked != str(workspace):
+        raise Refusal(f"{path} is the tmux socket folder of the workspace {marked}: move it aside and start again")
+
+
+def make_private_dir(path: Path) -> None:
+    """Create `path` as a folder only this user can open, or accept it if it
+    already is one. In a shared folder such as /tmp, anything else (a link, a
+    file, another user's folder, one others can open) is refused: its sockets
+    could be another user's, or reachable by them."""
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Refusal(
+            f"{path} is not a folder private to this user (owner {info.st_uid}, mode {stat.filemode(info.st_mode)}): "
+            "move it aside and start again"
+        )
+
+
 def _prune(state: Path) -> None:
     """Remove the policy files of sessions that have ended."""
     for stale in state.glob(f"policy-{os.uname().nodename}-*.json"):  # this host's: another's pids are not ours
@@ -615,11 +703,19 @@ def main(argv: list[str]) -> int:
         ports = set_aside() if needed and any(AGENTS[a].get("loopback") for a in agents) else []
         if ports:
             policy["localPorts"] = ports
+        # macOS: Unix sockets only in the session's own tmux folder (Linux gives a private /tmp instead).
+        sockets = None if LINUX else tmux_socket_dir(state.name)
+        if sockets is not None:
+            policy["network"]["allowUnixSockets"] = [str(sockets)]
+            policy["filesystem"]["allowWrite"].append(str(sockets))
+            policy["filesystem"]["denyWrite"].append(str(sockets / SOCKET_DIR_OWNER))  # the claim stays
         if args.print_policy:
             print(json.dumps(policy, indent=2))
             return 0
         for directory in (state, *private):
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if sockets is not None:
+            claim_socket_dir(sockets, workspace)
         for entry in (e for name in agents for e in AGENTS[name]["state"]):
             path = _path(entry.rstrip("/"))  # an agent's first session needs its home, and its state file
             if entry.endswith("/"):
@@ -659,6 +755,10 @@ def main(argv: list[str]) -> int:
         log = f"; denied connections are logged to {state}/denied.log"
     else:
         os.environ.update(TMPDIR=str(tmp), CLAUDE_CODE_TMPDIR=str(tmp), TMPPREFIX=f"{tmp}/zsh")
+        # tmux inside uses the session's own servers, never the host's (whose socket is refused anyway).
+        for name in ("TMUX", "TMUX_PANE"):
+            os.environ.pop(name, None)
+        os.environ["TMUX_TMPDIR"] = str(sockets)
         if Path("/etc/ssl/cert.pem").exists():  # some agents verify TLS through trustd, which the sandbox blocks
             os.environ["SSL_CERT_FILE"] = "/etc/ssl/cert.pem"
         launcher = [shutil.which("srt") or "srt", "-s", str(policy_file), "--"]

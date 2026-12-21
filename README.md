@@ -38,7 +38,7 @@ The session starts in the current directory when that is inside the workspace, o
 
 As enforced on Linux; on macOS, `srt` enforces the same policy for files and network.
 
-- **Write:** the workspace and everything beneath it; the agents' own state (`~/.claude`, `~/.claude.json`, `~/.codex`, OpenCode's data); a private `/tmp`; a private cache per workspace. Nothing else, unless you add `writable` paths.
+- **Write:** the workspace and everything beneath it; the agents' own state (`~/.claude`, `~/.claude.json`, `~/.codex`, OpenCode's data); a private `/tmp`; a private cache per workspace; on macOS, the workspace's tmux socket folder (`/tmp/asb` and the first six characters of the state folder's id). Nothing else, unless you add `writable` paths.
 - **Read:** everything except credentials: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.git-credentials`, `~/.config/gh`, `~/.pypirc`. Environment variables that look like credentials (`*TOKEN*`, `*SECRET*`, `*_KEY`, `AWS_*`, ...) are withheld, except the agents' own API keys and those in `pass_env`.
 - **Kept read-only,** so the agent cannot use them to run code outside the sandbox later:
   - the agents' configuration, instructions, skills, hooks, plugins and installed code, including wherever a link inside them points;
@@ -46,7 +46,7 @@ As enforced on Linux; on macOS, `srt` enforces the same policy for files and net
   - the agents' project settings (`.claude/`, `.mcp.json`, `.codex/`, `.opencode/`, `opencode.json`) at the workspace's root and each repository's root.
 
   A write grant that would reach this tool, an agent's command, the Python that runs them, the configuration file or this tool's own state is refused.
-- **Network:** HTTP(S) to the allowed domains only — each detected agent's API plus your `domains` — through a proxy outside the sandbox. No other TCP (but see [Limits](#limits) for Linux without network namespaces), no UDP (so no DNS), no raw sockets. Requests the proxy refuses are logged to `denied.log` in the state folder, not shown.
+- **Network:** HTTP(S) to the allowed domains only — each detected agent's API plus your `domains` — through a proxy outside the sandbox. No other TCP (but see [Limits](#limits) for Linux without network namespaces), no UDP (so no DNS), no raw sockets. On Linux, requests the proxy refuses are logged to `denied.log` in the state folder, not shown; on macOS they are refused without a log.
 - **Processes:** it cannot signal or trace your other processes, reach your tmux servers, SSH agent, desktop or system bus, or Docker, or inject input into your terminal.
 - **Slurm** (Linux, `--slurm`): `sbatch`, `squeue`, `sacct`, `scancel`, `scontrol show`, `sinfo` and `sacctmgr show` work, acting only on jobs submitted from this workspace, and each job runs inside the same sandbox on its compute node. The script must be in a writable folder, `srun` and `salloc` are unavailable, and options that would act outside the sandbox (`--export`, `--wrap`, `--uid`, ...) are refused with a reason.
 
@@ -69,7 +69,7 @@ Optional, in `~/.config/agent-sandbox/config.json`:
 ```
 
 - `domains`: more allowed hosts. `example.com` is that host, `*.example.com` its subdomains, `host:port` one port.
-- `writable`: more writable paths. One that covers protected configuration unprotects it, for a session in which the agent should edit its own skills or settings.
+- `writable`: more writable paths. One that covers protected configuration unprotects it, for a session in which the agent should edit its own skills or settings; one inside it is writable while the rest stays protected, such as the project-manager toolkit's `ledger` folder in its checkout.
 - `hidden` / `readable`: hide more paths, or un-hide one of the defaults.
 - `pass_env`: credential-like environment variables to pass in.
 - `agents`: whose domains and state to include (default: each of `claude`, `codex`, `opencode` found on `PATH`).
@@ -91,9 +91,9 @@ If your shell's startup files put another folder first on `PATH`, end them with 
 
 ## Using it with other tools
 
-Inside, `SANDBOX_RUNTIME=1` is set. Run a tool that has its own sandbox with that sandbox off: sandboxes do not nest, and the outer one confines it. Orchestration that launches further agents (subagents, delegates, tmux sessions) works, and they are inside too. On Linux, tmux servers started inside are private to the session; on macOS the policy allows no Unix sockets, so tmux does not start inside.
+Inside, `SANDBOX_RUNTIME=1` is set. Run a tool that has its own sandbox with that sandbox off: sandboxes do not nest, and the outer one confines it. Orchestration that launches further agents (subagents, delegates, tmux sessions) works, and they are inside too. tmux servers started inside are private, and cannot reach yours: on Linux they live in the session's private `/tmp`; on macOS in the workspace's own socket folder, the one place the policy lets a sandboxed process use Unix sockets, so a later session in the same workspace reaches them too. The workspace's sessions share their servers, so what one session's configuration grants, a session with a narrower one can reach through them. To watch them on macOS, attach from an `agent-sandbox` shell in that workspace, not from a shell outside: a session can run a command in the client attached to it, and a client outside is unsandboxed.
 
-To run a long-lived orchestrator, such as a campaign or plan of the project-manager toolkit with no sandbox in its brief, start `agent-sandbox` with no command and run the orchestrator in that shell; restart it there too, so the sessions it started stay reachable. They belong to this sandbox: once it ends they lose their network and cannot be reached, so end them first. On a remote host, run `agent-sandbox` inside tmux so a lost connection does not end it. Put every folder it writes (the repository, its worktrees, the campaign's records and results) in the workspace or `writable`, and the model hosts of any other harness in `domains`. Git cannot write a repository's config inside, so a setting it needs there, such as the `extensions.worktreeConfig` a sparse checkout needs, is made once outside.
+To run a long-lived orchestrator, such as a campaign or plan of the project-manager toolkit with no sandbox in its brief, start `agent-sandbox` with no command and run the orchestrator in that shell; restart it there too, so the sessions it started stay reachable. They belong to this sandbox: once it ends they lose their network (on Linux they cannot be reached either; on macOS a later session in the workspace can still reach them, without network), so end them first. On a remote host, run `agent-sandbox` inside tmux so a lost connection does not end it. Put every folder it writes (the repository, its worktrees, the campaign's records and results, and the toolkit's `ledger` folder unless `PM_LEDGER_DIR` moves it) in the workspace or `writable`, and the model hosts of any other harness in `domains`. Git cannot write a repository's config inside, so a setting it needs there, such as the `extensions.worktreeConfig` a sparse checkout needs, is made once outside.
 
 ## Limits
 
@@ -103,7 +103,7 @@ To run a long-lived orchestrator, such as a campaign or plan of the project-mana
 - On Linux, `/tmp` inside is memory-backed and discarded at exit; on macOS the session's temp directory is kept with its state.
 - On Linux, protected paths that do not exist yet are created empty first (`{}` for JSON), so the agent cannot create them with content: for example `~/.claude/agents/` or a project's `.claude/`.
 
-Each workspace's session policies, denied-connection log, cache, macOS temp directory and Slurm job list are in `~/.local/state/agent-sandbox/<id>/`.
+Each workspace's session policies, denied-connection log (Linux), cache, macOS temp directory and Slurm job list are in `~/.local/state/agent-sandbox/<id>/`.
 
 ## Tests
 
@@ -111,4 +111,4 @@ Each workspace's session policies, denied-connection log, cache, macOS temp dire
 python3 -m unittest discover -s tests
 ```
 
-The boundary test runs for real where `agent-sandbox check` succeeds. Tested on an AlmaLinux 9 HPC login node (kernel 5.14 with Landlock ABI 6, bubblewrap 0.6.3, Slurm 25.11, no network namespaces) with Claude Code, Codex and OpenCode. The macOS path uses `srt` with the same policy but has not been tested on macOS.
+The boundary tests run for real where the host can sandbox: on Linux where `agent-sandbox check` succeeds, on macOS where `srt` is installed; elsewhere they are skipped. It has been used with Claude Code, Codex and OpenCode on a Linux HPC login node (a RHEL 9 kernel with Landlock ABI 6 backported, bubblewrap, Slurm, no network namespaces), and with Claude Code and Codex on macOS.

@@ -158,6 +158,39 @@ class TestPolicy(FakeHome):
         self.assertIn(f"{self.home}/.claude/settings.json", fs["denyWrite"])
         self.assertNotIn(f"{self.home}/.ssh", fs["denyRead"])
 
+    def test_a_writable_folder_inside_protected_configuration_leaves_the_rest_protected(self) -> None:
+        ledger = self.checkout / "ledger"
+        (ledger / "host").mkdir(parents=True)
+        (self.checkout / "scripts").mkdir()
+        (self.checkout / "SKILL.md").write_text("")
+        config = {"writable": [str(ledger / "host")]}
+        with mock.patch.object(asb, "LINUX", True):  # the write mount goes over the read-only one
+            self.assertIn(str(self.checkout), self.policy(config)["denyWrite"])
+        with mock.patch.object(asb, "LINUX", False):  # srt's deny would win, so entry by entry
+            fs = self.policy(config)
+        for path in (self.checkout / "SKILL.md", self.checkout / "scripts"):
+            self.assertIn(str(path), fs["denyWrite"])
+        for path in (self.checkout, ledger, ledger / "host"):
+            self.assertNotIn(str(path), fs["denyWrite"])
+        self.assertIn(str(ledger / "host"), fs["allowWrite"])
+        self.assertIn(f"{self.home}/.claude/settings.json", fs["denyWrite"])  # elsewhere, unchanged
+
+    def test_a_protected_folder_inside_another_write_grant_stays_protected_whole_on_macos(self) -> None:
+        skill = self.home / ".claude" / "skills" / "direct"  # in ~/.claude, Claude's writable state
+        (skill / "ledger").mkdir(parents=True)
+        with mock.patch.object(asb, "LINUX", False):
+            fs = self.policy({"writable": [str(skill / "ledger")]})
+        self.assertIn(f"{self.home}/.claude/skills", fs["denyWrite"])  # else a new skill could be made there
+        ledger = self.checkout / "sub" / "ledger"
+        ledger.mkdir(parents=True)
+        (self.checkout / "SKILL.md").write_text("")
+        for grant, expected in (
+            (self.checkout, [str(self.checkout)]),  # the workspace is the checkout itself: whole
+            (self.checkout / "sub", [str(self.checkout / "SKILL.md"), str(self.checkout / "sub")]),  # on the way
+        ):
+            with self.subTest(grant=grant.name):
+                self.assertEqual(asb.carve_out([str(self.checkout)], [ledger], [str(grant), str(ledger)]), expected)
+
     def test_missing_configuration_in_a_write_grant_is_made_empty(self) -> None:
         claude = self.home / ".claude"
         asb.ensure_exists([f"{claude}/agents/", f"{claude}/x.json", f"{claude}/CLAUDE.md"], [claude])
@@ -289,6 +322,176 @@ class TestCommand(unittest.TestCase):
                 asb.local_binding({}, ["opencode"], netns=False)
         self.assertTrue(asb.local_binding({"local_binding": True}, ["opencode"], netns=False))
         self.assertFalse(asb.local_binding({}, ["claude"], netns=False))
+
+
+class TestTmuxSockets(unittest.TestCase):
+    """macOS: the session's own tmux socket folder, the one place a sandboxed
+    process may bind or connect to a Unix socket."""
+
+    def test_the_folder_is_per_workspace_and_leaves_room_for_any_tmux_server_name(self) -> None:
+        folder = asb.tmux_socket_dir("ca83e56f36ab02e7")
+        self.assertEqual(folder, asb.tmux_socket_dir("ca83e56f99999999"))  # the same workspace's later session
+        self.assertNotEqual(folder, asb.tmux_socket_dir("0123456f36ab02e7"))
+        self.assertEqual(folder.parent, Path(os.path.realpath("/tmp")))  # tmux resolves it before use
+        # The longest uid (10 digits) and the project-manager toolkit's longest
+        # server name (64 characters) still fit a socket path's 103 bytes.
+        socket_file = f"{folder}/tmux-4294967295/{'n' * 64}"
+        self.assertLessEqual(len(socket_file.encode()), 103)
+
+    def test_a_private_folder_is_made_or_accepted_and_anything_else_refused(self) -> None:
+        root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, root, True)
+        made = root / "made"
+        asb.make_private_dir(made)
+        self.assertEqual(made.stat().st_mode & 0o777, 0o700)
+        asb.make_private_dir(made)  # a later session's: accepted as it is
+        loose, link, file = root / "loose", root / "link", root / "file"
+        loose.mkdir(mode=0o755)
+        loose.chmod(0o755)
+        link.symlink_to(made)
+        file.write_text("")
+        for path in (loose, link, file):
+            with self.subTest(path=path.name), self.assertRaises(asb.Refusal):
+                asb.make_private_dir(path)
+
+    def test_the_folder_is_claimed_by_its_workspace_and_refused_to_another(self) -> None:
+        root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, root, True)
+        folder = root / "asb000000"
+        asb.claim_socket_dir(folder, Path("/w/one"))
+        asb.claim_socket_dir(folder, Path("/w/one"))  # the same workspace's later session
+        with self.assertRaises(asb.Refusal):
+            asb.claim_socket_dir(folder, Path("/w/two"))  # a workspace whose short name collides
+
+
+_CAN_SANDBOX_MACOS = (
+    sys.platform == "darwin"
+    and all(shutil.which(tool) for tool in ("srt", "tmux"))
+    and os.environ.get("SANDBOX_RUNTIME") != "1"
+)
+
+
+@unittest.skipUnless(_CAN_SANDBOX_MACOS, "macOS with srt and tmux, outside any sandbox, is required")
+class TestMacBoundary(unittest.TestCase):
+    """One real macOS session through the launcher: writes, hidden files,
+    credentials, egress, Unix sockets and tmux. A fake home and no agents,
+    so it touches nothing of the user's and needs no outside network."""
+
+    def test_the_boundary_holds(self) -> None:
+        import http.server
+        import socket
+        import threading
+
+        tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        home, work = tmp / "home", tmp / "home" / "work"
+        (home / ".ssh").mkdir(parents=True)
+        (home / ".ssh" / "id").write_text("secret")
+        work.mkdir()
+        config = tmp / "config.json"
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)  # cleanups run last first: shut down, then close
+        self.addCleanup(server.shutdown)
+        other = http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler)
+        threading.Thread(target=other.serve_forever, daemon=True).start()  # listening, but not allowed
+        self.addCleanup(other.server_close)
+        self.addCleanup(other.shutdown)
+        port = server.server_address[1]
+        config.write_text(json.dumps({"agents": [], "domains": [f"127.0.0.1:{port}"]}))
+        host_socket = socket.socket(socket.AF_UNIX)  # a service of the host's, outside the sandbox
+        host_socket.bind(str(tmp / "host.sock"))
+        host_socket.listen()
+        self.addCleanup(host_socket.close)
+        state_id = asb.hashlib.sha256(str(work).encode()).hexdigest()[:16]
+        sockets = asb.tmux_socket_dir(state_id)
+        if sockets.exists():  # another workspace's, sharing the short name
+            self.skipTest(f"{sockets} exists already")
+
+        def remove_if_ours() -> None:  # never another workspace's, claimed meanwhile
+            owner = sockets / asb.SOCKET_DIR_OWNER
+            if owner.exists() and owner.read_text(encoding="utf-8").strip() == str(work):
+                subprocess.run(
+                    ["tmux", "-S", f"{sockets}/tmux-{os.getuid()}/probe", "kill-server"], capture_output=True
+                )
+                shutil.rmtree(sockets, True)
+
+        self.addCleanup(remove_if_ours)
+        probe = f"""
+import os, shutil, socket, subprocess, urllib.request
+def attempt(name, action):
+    try:
+        action(); print(name, "allowed")
+    except OSError:
+        print(name, "denied")
+def bind(path):
+    socket.socket(socket.AF_UNIX).bind(path)
+attempt("work", lambda: open("{work}/f", "w").close())
+attempt("parent", lambda: open("{tmp}/f", "w").close())
+attempt("ssh", lambda: open("{home}/.ssh/id").read())
+print("token", os.environ.get("PROBE_TOKEN"))
+print("host-tmux", os.environ.get("TMUX"), os.environ.get("TMUX_PANE"))
+print("tmux-dir", os.environ.get("TMUX_TMPDIR"))
+attempt("socket-dir-claim", lambda: open(os.environ["TMUX_TMPDIR"] + "/workspace", "w").close())
+attempt("socket-in-tmux-dir", lambda: bind(os.environ["TMUX_TMPDIR"] + "/s"))
+attempt("socket-in-work", lambda: bind("{work}/s"))
+attempt("host-socket", lambda: socket.socket(socket.AF_UNIX).connect("{tmp}/host.sock"))
+os.symlink("{tmp}/host.sock", os.environ["TMUX_TMPDIR"] + "/link")  # Seatbelt resolves it
+attempt("host-socket-by-link", lambda: socket.socket(socket.AF_UNIX).connect(os.environ["TMUX_TMPDIR"] + "/link"))
+attempt("host-socket-hard-linked", lambda: os.link("{tmp}/host.sock", os.environ["TMUX_TMPDIR"] + "/hard"))
+attempt("direct", lambda: socket.create_connection(("127.0.0.1", {port}), timeout=5))
+for name in ("NO_PROXY", "no_proxy"):  # loopback is the test server, reached through the proxy
+    os.environ.pop(name, None)
+proxy = urllib.request.build_opener(urllib.request.ProxyHandler({{"http": os.environ["HTTP_PROXY"]}}))
+attempt("proxied", lambda: proxy.open("http://127.0.0.1:{port}/", timeout=10).read())
+attempt("refused", lambda: proxy.open("http://127.0.0.1:{other.server_address[1]}/", timeout=10).read())
+started = subprocess.run(["tmux", "-L", "probe", "new-session", "-d", "sleep 30"]).returncode == 0
+listed = subprocess.run(["tmux", "-L", "probe", "list-sessions"], capture_output=True).returncode == 0
+subprocess.run(["tmux", "-L", "probe", "kill-server"], capture_output=True)
+print("tmux", started and listed)
+"""
+        environ = {
+            **os.environ,
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(tmp / "xdg-config"),
+            "XDG_STATE_HOME": str(tmp / "xdg-state"),
+            "PROBE_TOKEN": "withheld",
+            "TMUX": "/private/tmp/tmux-0/default,1,0",
+            "TMUX_PANE": "%1",
+            "TMUX_TMPDIR": str(tmp),
+        }
+        result = subprocess.run(
+            [sys.executable, str(_SCRIPT), "-c", str(config), "-w", str(work), "--"]
+            + [sys.executable, "-I", "-c", probe],
+            capture_output=True,
+            text=True,
+            cwd=work,
+            env=environ,
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.splitlines(),
+            [
+                "work allowed",
+                "parent denied",
+                "ssh denied",
+                "token None",
+                "host-tmux None None",
+                f"tmux-dir {sockets}",
+                "socket-dir-claim denied",
+                "socket-in-tmux-dir allowed",
+                "socket-in-work denied",
+                "host-socket denied",
+                "host-socket-by-link denied",
+                "host-socket-hard-linked denied",
+                "direct denied",
+                "proxied allowed",
+                "refused denied",
+                "tmux True",
+            ],
+        )
+        self.assertFalse((tmp / "f").exists())
 
 
 if __name__ == "__main__":

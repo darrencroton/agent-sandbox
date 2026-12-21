@@ -63,7 +63,9 @@ class TestSbatchBroker(unittest.TestCase):
     wrapper it was given."""
 
     def setUp(self) -> None:
-        tmp = Path(tempfile.mkdtemp())
+        # Resolved, as the launcher resolves write grants: on macOS the
+        # temporary directory is under /var, a link to /private/var.
+        tmp = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(tmp)]))
         self.work = tmp / "work"
         self.work.mkdir()
@@ -174,7 +176,7 @@ class TestBoundary(unittest.TestCase):
     """One real run: writes, egress, UDP and the private /tmp."""
 
     def test_the_boundary_holds(self) -> None:
-        tmp = Path(tempfile.mkdtemp())
+        tmp = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(tmp)]))
         work, locked = tmp / "work", tmp / "work" / "locked"
         locked.mkdir(parents=True)
