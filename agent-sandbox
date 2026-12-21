@@ -31,6 +31,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -162,12 +163,19 @@ def load_config(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     config = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise Refusal(f"{path}: must hold a JSON object")
     unknown = set(config) - CONFIG_KEYS
     if unknown:
         raise Refusal(f"{path}: unknown keys {', '.join(sorted(unknown))}")
-    for key in ("slurm", "local_binding"):
-        if key in config and not isinstance(config[key], bool):
+    for key, value in config.items():
+        if key in ("slurm", "local_binding") and not isinstance(value, bool):
             raise Refusal(f"{path}: {key} must be true or false")
+        if key == "workspace" and not isinstance(value, str):
+            raise Refusal(f"{path}: workspace must be a string")
+        if key not in ("slurm", "local_binding", "workspace"):
+            if not (isinstance(value, list) and all(isinstance(item, str) for item in value)):
+                raise Refusal(f"{path}: {key} must be a list of strings")
     return config
 
 
@@ -205,12 +213,15 @@ def protected(entries: list[str]) -> list[str]:
 
 
 def scan_workspace(workspace: Path, project: list[str]) -> tuple[list[str], list[str], list[str]]:
-    """What to pin, protect and create in the workspace (to SCAN_DEPTH): each
-    repository's `.git` is bound on itself, so it cannot be renamed away; its
-    hooks, the hooks directory and every config file git reads from inside
-    the workspace (including includes) are read-only, as is a worktree's
-    `.git` file; and at the workspace and each repository's root, the
-    agents' project configuration. Returns (write, deny, missing to create)."""
+    """What to pin, protect and create for the workspace (scanned to
+    SCAN_DEPTH). Each repository's `.git` is bound on itself, so it cannot be
+    renamed away. Kept read-only, wherever they are: in its git directory and
+    those inside it (`_inner_git_dirs`), the hooks (with what they link to),
+    config, `commondir` and `config.worktree`; for each repository, linked
+    worktree checkout and a repository the workspace lies in, the hooks
+    folder and every config file git reads; a worktree's `.git` file; and at
+    each of those roots, the agents' project configuration. Returns (write,
+    deny, missing to create)."""
     write: list[str] = []
     deny: list[str] = []
     create: list[str] = []
@@ -226,7 +237,24 @@ def scan_workspace(workspace: Path, project: list[str]) -> tuple[list[str], list
                 roots.append(directory)
                 if entry.is_dir(follow_symlinks=False):
                     write.append(entry.path)
-                    deny.extend([f"{entry.path}/hooks", f"{entry.path}/config"])
+                    modules, worktrees = _inner_git_dirs(entry.path)
+                    for git_dir in [entry.path, *modules]:
+                        # A `commondir` file would send git to config and hooks elsewhere: one is made, naming
+                        # the directory itself (as when there is none), so that it can be kept read-only.
+                        deny.extend([*protected([f"{git_dir}/hooks"]), f"{git_dir}/config", f"{git_dir}/commondir"])
+                        for name in ("hooks/", "commondir"):
+                            if not os.path.lexists(f"{git_dir}/{name.rstrip('/')}"):
+                                create.append(f"{git_dir}/{name}")
+                    # Empty if missing, as few have one. A worktree's `commondir` names the config and hooks
+                    # it uses, and `gitdir` its checkout, which the scan may not reach: a root of its own.
+                    deny.extend(f"{git_dir}/config.worktree" for git_dir in modules)
+                    for git_dir in worktrees:
+                        deny.extend(f"{git_dir}/{name}" for name in ("commondir", "config.worktree", "gitdir"))
+                        try:
+                            git_file = os.path.join(git_dir, Path(f"{git_dir}/gitdir").read_text().rstrip("\n"))
+                        except OSError:
+                            continue
+                        roots.append(os.path.dirname(os.path.normpath(git_file)))
                 else:
                     deny.append(entry.path)
             elif depth < SCAN_DEPTH and entry.is_dir(follow_symlinks=False) and not entry.name.startswith("."):
@@ -235,13 +263,15 @@ def scan_workspace(workspace: Path, project: list[str]) -> tuple[list[str], list
 
     scan(str(workspace), 0)
     for root in dict.fromkeys(roots):
-        if root != str(workspace) or os.path.exists(os.path.join(root, ".git")):
-            files, hooks = _git_config(root)
-            deny += [f for f in files if _under(f, workspace)]
-            create += [f for f in files if _under(f, workspace) and not os.path.exists(f)]
-            if hooks and _under(hooks, workspace):
-                deny.append(hooks)
-                create += [] if os.path.exists(hooks) else [hooks + "/"]
+        files, hooks = _git_config(root)
+        # Wherever they are: a worktree's checkout may be in a write grant other than the workspace, and the
+        # scripts a hook links to may be anywhere. What is missing is made only where a write grant could.
+        deny += [*files, *protected([hooks] if hooks else [])]
+        create += [f for f in files if not os.path.exists(f)]
+        if hooks and not os.path.exists(hooks):
+            create.append(hooks + "/")
+        if os.path.isfile(os.path.join(root, ".git")):  # a worktree's link to its git directory
+            deny.append(os.path.join(root, ".git"))
         for name in project:
             path = os.path.join(root, name.rstrip("/"))
             if os.path.lexists(path):
@@ -252,36 +282,63 @@ def scan_workspace(workspace: Path, project: list[str]) -> tuple[list[str], list
     return write, deny, create
 
 
-def _git_config(root: str) -> tuple[list[str], str | None]:
-    """The config files git reads for the repository at `root` (with any
-    include it names, present or not) and its `core.hooksPath`, resolved."""
+def _inner_git_dirs(git_dir: str) -> tuple[list[str], list[str]]:
+    """The git directories inside `git_dir`, which git uses with their own
+    config and hooks: each submodule's under `modules/` (its name a path,
+    nested submodules within it) and each linked worktree's under
+    `worktrees/`. Returns (submodules', worktrees')."""
+    modules: list[str] = []
+    worktrees: list[str] = []
+    pending = [git_dir]
+    while pending:
+        current = pending.pop()
+        try:
+            worktrees += [e.path for e in os.scandir(f"{current}/worktrees") if e.is_dir(follow_symlinks=False)]
+        except OSError:
+            pass
+        for directory, dirs, files in os.walk(f"{current}/modules"):
+            if "HEAD" in files:  # a submodule's git directory
+                modules.append(directory)
+                pending.append(directory)
+                dirs[:] = []
+    return modules, worktrees
+
+
+def _git(root: str, *args: str) -> str:
+    """The output of `git -C root ARGS`; empty when git is missing. Refusal
+    when it hangs, rather than leave what it would name unprotected."""
     git = shutil.which("git")
     if not git:
-        return [], None
+        return ""
     try:
-        result = subprocess.run(
-            [git, "-C", root, "config", "--list", "--show-origin", "-z"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return [], None
-    fields = result.stdout.split("\0")
+        return subprocess.run([git, "-C", root, *args], capture_output=True, text=True, timeout=20, check=False).stdout
+    except subprocess.TimeoutExpired:
+        raise Refusal(f"git did not answer for {root} in time, so its hooks and config cannot be protected") from None
+    except OSError:
+        return ""
+
+
+def _git_config(root: str) -> tuple[list[str], str | None]:
+    """The config files git reads for the repository at or above `root`
+    (with any include it names, present or not) and its hooks folder
+    (`core.hooksPath`, else the common git directory's), resolved. Git gives
+    config paths relative to the top of the working tree."""
+    found = _git(root, "rev-parse", "--show-toplevel", "--git-common-dir").split("\n")
+    top = found[0] if len(found) > 2 else root
+    hooks = os.path.normpath(os.path.join(root, found[1], "hooks")) if len(found) > 2 else None
+    fields = _git(top, "config", "--list", "--show-origin", "-z").split("\0")
     files: list[str] = []
-    hooks = None
     for origin, item in zip(fields[0::2], fields[1::2]):
         if not origin.startswith("file:"):
             continue
-        source = os.path.normpath(os.path.join(root, origin[5:]))
+        source = os.path.normpath(os.path.join(top, origin[5:]))
         files.append(source)
         key, _, value = item.partition("\n")
         if key == "core.hookspath":
-            hooks = os.path.normpath(os.path.join(root, os.path.expanduser(value)))
+            hooks = os.path.normpath(os.path.join(top, os.path.expanduser(value)))
         elif key == "extensions.worktreeconfig" and value.lower() in ("true", "yes", "on", "1"):
-            if os.path.isdir(os.path.join(root, ".git")):
-                files.append(os.path.join(root, ".git", "config.worktree"))
+            if os.path.isdir(os.path.join(top, ".git")):
+                files.append(os.path.join(top, ".git", "config.worktree"))
         elif re.fullmatch(r"include(if\..*)?\.path", key):
             files.append(os.path.normpath(os.path.join(os.path.dirname(source), os.path.expanduser(value))))
     return list(dict.fromkeys(files)), hooks
@@ -289,23 +346,42 @@ def _git_config(root: str) -> tuple[list[str], str | None]:
 
 def ensure_exists(entries: list[str], writable: list[Path]) -> None:
     """On Linux a read-only mount needs its path to exist: make each missing
-    protected entry that a write grant would let the agent create, empty
-    (`{}` for JSON), so the agent cannot create it with content instead."""
+    protected entry (a path, not a pattern) that a write grant would let the
+    agent create, empty (`{}` for JSON, `.` for git's `commondir`), with any
+    folders missing above it, so the agent cannot create it with content."""
     roots = [os.path.realpath(w) for w in writable]
     for entry in entries:
-        path = entry.rstrip("/")
-        parent = os.path.realpath(os.path.dirname(path))
-        if "*" in entry or os.path.lexists(path) or not os.path.isdir(parent):
+        path = os.path.abspath(entry.rstrip("/"))
+        if os.path.lexists(path):
             continue
-        if not any(_under(parent, root) for root in roots):
+        existing = os.path.dirname(path)
+        while not os.path.lexists(existing):
+            existing = os.path.dirname(existing)
+        real = os.path.realpath(existing)
+        if not os.path.isdir(real) or not any(_under(real, root) for root in roots):
             continue
-        target = os.path.join(parent, os.path.basename(path))
-        if entry.endswith("/"):
-            os.mkdir(target)
+        target = os.path.join(real, os.path.relpath(path, existing))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if os.path.basename(target) == "commondir":
+            content = b".\n"  # git's own directory, as when there is none
+        elif target.endswith(".json"):
+            content = b"{}\n"
         else:
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-            os.write(fd, b"{}\n" if target.endswith(".json") else b"")
-            os.close(fd)
+            content = b""
+        try:
+            if entry.endswith("/"):
+                os.mkdir(target)
+            else:  # written aside, then linked into place: never seen empty, never over what is there
+                fd, temporary = tempfile.mkstemp(prefix=".agent-sandbox-", dir=os.path.dirname(target))
+                try:
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(content)
+                        os.fchmod(stream.fileno(), 0o644)
+                    os.link(temporary, target)
+                finally:
+                    os.unlink(temporary)
+        except FileExistsError:
+            continue  # made by a session starting at the same time
 
 
 def active_agents(config: dict[str, Any]) -> list[str]:
@@ -340,8 +416,8 @@ def build_policy(config: dict[str, Any], workspace: Path, agents: list[str], *, 
     # A path the user made writable is no longer protected, and one made readable is no longer hidden.
     deny = [p for p in protected(config_entries) + scanned_deny if not _within(p, user_writable)]
     hidden = [p for p in (str(_path(h)) for h in hidden) if p not in readable]
-    create = [e for e in config_entries + create if not _within(e.rstrip("/"), user_writable)]
     patterns = {e for e in config_entries if "*" in e}
+    create = [e for e in config_entries + create if e not in patterns and not _within(e.rstrip("/"), user_writable)]
 
     def entries(paths: list[str]) -> list[Any]:
         # Linux reads a string with * ? [ ] as a pattern; every concrete path is a literal there.
@@ -379,9 +455,7 @@ def host_code(agents: list[str], command: list[str]) -> list[str]:
     return out
 
 
-def command_line(
-    command: list[str], agents: list[str], ask: bool, trusted: list[str] = ()
-) -> tuple[list[str], dict[str, str]]:
+def command_line(command: list[str], agents: list[str], ask: bool) -> tuple[list[str], dict[str, str]]:
     """COMMAND with a known agent's arguments, and the environment every
     known agent wants."""
     env: dict[str, str] = {}
@@ -411,7 +485,9 @@ def write_wrappers(directory: Path, agents: list[str]) -> None:
             continue
         if agent.get("wrapper"):
             launch = shlex.join([sys.executable, "-I", str(HERE / agent["wrapper"]), os.path.realpath(real)])
-            _install(directory, name, ["#!/bin/sh", f"# agent-sandbox: {name} inside the sandbox", f'exec {launch} "$@"'])
+            _install(
+                directory, name, ["#!/bin/sh", f"# agent-sandbox: {name} inside the sandbox", f'exec {launch} "$@"']
+            )
             continue
         flags = " ".join(shlex.quote(a) for a in agent["always"])
         if agent.get("trust"):
@@ -532,12 +608,19 @@ def main(argv: list[str]) -> int:
             sys.path.insert(0, str(HERE))
             import sandbox_linux
 
-            netns = sandbox_linux.capability()[1]
+            try:
+                netns = sandbox_linux.capability()[1]
+            except sandbox_linux.SetupError as error:
+                raise Refusal(f"{error} (agent-sandbox check says more)") from None
         config["local_binding"] = local_binding(config, command, netns)
         # Before anything runs (git scans the workspace): no write grant may reach what runs
         # or configures sessions from outside. The agents' own homes hold their commands,
-        # kept read-only inside, but never this tool's configuration.
+        # kept read-only inside, but never this tool's configuration or state (session policies).
         state_dirs = [_path(e.rstrip("/")) for name in agents for e in AGENTS[name]["state"]]
+        state_real = os.path.realpath(STATE)
+        for root in (os.path.realpath(r) for r in [*writable, *state_dirs]):
+            if _under(state_real, root) or _under(root, state_real):
+                raise Refusal(f"the write grant {root} overlaps agent-sandbox's own state, {STATE}")
         for code, roots in [(c, [workspace, *writable]) for c in host_code(agents, command)] + [
             (c, [workspace, *writable, *state_dirs]) for c in (str(config_path), str(CONFIG))
         ]:
@@ -562,9 +645,9 @@ def main(argv: list[str]) -> int:
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         for directory in (d for name in agents for d in AGENTS[name]["state"] if d.endswith("/")):
             _path(directory).mkdir(parents=True, exist_ok=True)  # an agent's first session needs its home
+        write_paths = [e["path"] if isinstance(e, dict) else e for e in policy["filesystem"]["allowWrite"]]
         if LINUX:
-            writable = [Path(e["path"] if isinstance(e, dict) else e) for e in policy["filesystem"]["allowWrite"]]
-            ensure_exists(create, writable)
+            ensure_exists(create, [Path(p) for p in write_paths])
         write_wrappers(state / "bin", agents)  # the state directory is read-only inside
         _prune(state)
         # One file per session (its pid survives the exec), so concurrent sessions cannot swap policies.
@@ -574,8 +657,7 @@ def main(argv: list[str]) -> int:
         print(f"agent-sandbox: {error}", file=sys.stderr)
         return 2
 
-    literal = [e["path"] if isinstance(e, dict) else e for e in policy["filesystem"]["allowWrite"]]
-    projects = [str(workspace), str(start), *(os.path.dirname(p) for p in literal if p.endswith("/.git"))]
+    projects = [str(workspace), str(start), *(os.path.dirname(p) for p in write_paths if p.endswith("/.git"))]
     command, env = command_line(command, agents, args.ask)
     if command[0] in AGENTS and (state / "bin" / command[0]).exists():
         command[0] = str(state / "bin" / command[0])

@@ -147,6 +147,28 @@ class TestSbatchBroker(unittest.TestCase):
             self.assertEqual(self.broker.run("sacct", ["-X"], str(self.work))[1], "-X --jobs=4242\n")
 
 
+class TestPlan(unittest.TestCase):
+    def test_a_read_only_entry_in_a_hidden_directory_is_not_bound_where_it_would_show(self) -> None:
+        tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(tmp)]))
+        hidden, work, secret = tmp / "hidden", tmp / "work", tmp / "secret.cfg"
+        for path in (hidden / "hooks", work / "locked", work / "pinned" / "config"):
+            path.mkdir(parents=True)
+        secret.write_text("")
+        policy = {
+            "filesystem": {
+                "denyRead": [str(hidden), str(secret), str(work / "pinned")],
+                "allowWrite": [str(work), str(work / "pinned")],  # a write bind at a masked path is the one in effect
+                "denyWrite": [str(p) for p in (hidden / "hooks", secret, work / "locked", work / "pinned" / "config")],
+            }
+        }
+        binds = ls.Plan(policy, job=False, ctl=tmp).binds
+        self.assertNotIn(str(hidden / "hooks"), binds)
+        self.assertEqual(binds.count(str(secret)), 1)  # its mask only
+        self.assertIn(str(work / "locked"), binds)
+        self.assertIn(str(work / "pinned" / "config"), binds)
+
+
 @unittest.skipUnless(_CAN_SANDBOX, "a Linux host the launcher's check accepts is required")
 class TestBoundary(unittest.TestCase):
     """One real run: writes, egress, UDP and the private /tmp."""

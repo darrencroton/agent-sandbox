@@ -109,11 +109,12 @@ def main(real: str, args: list[str]) -> int:
     given = args
     args = [a for a in options if a != "--standalone"] + args[end:]
     word = _skip(args, 0)
+    sub = _skip(args, word + 1)  # a group's subcommand
     group = SERVER_GROUPS.get(args[word], ()) if word < len(args) else ()
     if word < len(args) and args[word] in SERVER_COMMANDS:
         at = word + 1
-    elif group and _skip(args, word + 1) < len(args) and args[_skip(args, word + 1)] in group:
-        at = _skip(args, word + 1) + 1
+    elif sub < len(args) and args[sub] in group:
+        at = sub + 1
     elif word == len(args) or args[word].startswith("-") or os.path.isdir(args[word]):
         at = 0  # the interface
     else:  # another subcommand, as given
@@ -123,7 +124,8 @@ def main(real: str, args: list[str]) -> int:
 
     password = secrets.token_urlsafe(24)
     env = dict(os.environ, OPENCODE_PASSWORD=password, OPENCODE_SERVER_PASSWORD=password)
-    with tempfile.TemporaryFile() as log:
+    # Appended to: the server shares this file's offset, which reading it moves.
+    with tempfile.TemporaryFile("a+b") as log:
         server = None
         for port in ports:
             log.truncate(0)

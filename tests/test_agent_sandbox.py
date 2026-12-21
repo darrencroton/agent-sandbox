@@ -4,19 +4,32 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import io
+import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "agent-sandbox"
+sys.path.insert(0, str(_SCRIPT.parent))  # sandbox_linux, as the front end imports it
 _loader = importlib.machinery.SourceFileLoader("agent_sandbox", str(_SCRIPT))
 _spec = importlib.util.spec_from_loader("agent_sandbox", _loader)
 asb = importlib.util.module_from_spec(_spec)
 _loader.exec_module(asb)
+
+
+GIT_ID = {
+    **os.environ,
+    "GIT_AUTHOR_NAME": "a",
+    "GIT_AUTHOR_EMAIL": "a@b",
+    "GIT_COMMITTER_NAME": "a",
+    "GIT_COMMITTER_EMAIL": "a@b",
+}
 
 
 class FakeHome(unittest.TestCase):
@@ -75,6 +88,64 @@ class TestPolicy(FakeHome):
         self.assertIn(f"{repo}/.githooks/", self.create)
         self.assertIn(str(self.workspace / "local.cfg"), self.create)
 
+    def test_submodule_and_worktree_git_directories_are_protected_too(self) -> None:
+        git = self.workspace / "repo" / ".git"
+        submodule, nested, worktree = git / "modules" / "libs" / "sub", git / "modules" / "a", git / "worktrees" / "wt"
+        for directory in (submodule / "hooks", nested / "modules" / "b", worktree):
+            directory.mkdir(parents=True)
+        for path in (submodule / "HEAD", nested / "HEAD", nested / "modules" / "b" / "HEAD", worktree / "commondir"):
+            path.write_text("")
+        hook = self.workspace / "repo" / "scripts" / "pre-commit"  # a hook linked to a script in the workspace
+        hook.parent.mkdir()
+        hook.write_text("")
+        (git / "hooks" / "pre-commit").symlink_to(hook)
+        fs = self.policy()
+        for path in (
+            git / "commondir",
+            hook,
+            submodule / "hooks",
+            submodule / "config",
+            submodule / "commondir",
+            nested / "modules" / "b" / "config",
+            worktree / "commondir",
+            worktree / "config.worktree",
+            worktree / "gitdir",
+        ):
+            self.assertIn(str(path), fs["denyWrite"])
+        # Missing ones are made: a hooks folder empty, a `commondir` naming its own directory.
+        self.assertIn(f"{nested}/hooks/", self.create)
+        self.assertIn(f"{git}/commondir", self.create)
+
+    def test_a_hidden_worktrees_hooks_and_a_shared_hooks_folders_links_are_protected(self) -> None:
+        repo, shared = self.workspace / "repo", self.root / "shared-hooks"
+        shared.mkdir()
+        script = repo / "check.sh"
+        script.write_text("")
+        (shared / "pre-commit").symlink_to(script)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "x"], check=True, env=GIT_ID)
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", str(repo / ".worktrees" / "x")], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "core.hooksPath", ".githooks"], check=True)
+        deny = self.policy()["denyWrite"]
+        self.assertIn(str(repo / ".worktrees" / "x" / ".githooks"), deny)  # where git looks in that checkout
+        subprocess.run(["git", "-C", str(repo), "config", "core.hooksPath", str(shared)], check=True)
+        self.assertIn(str(script), self.policy()["denyWrite"])
+
+    def test_a_workspace_inside_a_repository_protects_the_hooks_and_config_git_reads_from_it(self) -> None:
+        repo = self.home / "project"
+        workspace = repo / "scripts"
+        workspace.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (workspace / "check.sh").write_text("")
+        (repo / ".git" / "hooks" / "pre-commit").symlink_to(workspace / "check.sh")  # its default hooks folder
+        _write, deny, _create = asb.scan_workspace(workspace, [])
+        self.assertIn(str(workspace / "check.sh"), deny)
+        for key, value in (("core.hooksPath", "scripts/hooks"), ("include.path", "../scripts/local.cfg")):
+            subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
+        _write, deny, create = asb.scan_workspace(workspace, [])
+        for path in (workspace / "hooks", workspace / "local.cfg"):
+            self.assertIn(str(path), deny)
+        self.assertIn(f"{workspace}/hooks/", create)
+
     def test_links_anywhere_in_a_protected_folder_protect_their_targets(self) -> None:
         nested = self.home / ".claude" / "hooks" / "team"
         nested.mkdir(parents=True)
@@ -100,6 +171,55 @@ class TestPolicy(FakeHome):
         self.assertTrue((claude / "agents").is_dir())
         self.assertEqual((claude / "x.json").read_text(), "{}\n")
         self.assertEqual((claude / "CLAUDE.md").read_text(), "")
+        # Folders missing above an entry are made too, but only inside a write grant.
+        asb.ensure_exists([f"{self.workspace}/tools/git/hooks/", f"{self.root}/elsewhere/x/"], [self.workspace])
+        self.assertTrue((self.workspace / "tools" / "git" / "hooks").is_dir())
+        asb.ensure_exists([f"{self.workspace}/repo/.git/commondir"], [self.workspace])
+        self.assertEqual((self.workspace / "repo" / ".git" / "commondir").read_text(), ".\n")
+        self.assertFalse((self.root / "elsewhere").exists())
+
+    def test_a_malformed_configuration_is_refused(self) -> None:
+        path = self.root / "config.json"
+        for text in ('{"writable": "~/x"}', '{"domains": [1]}', '{"workspace": 3}', '{"slurm": "yes"}', "[]"):
+            with self.subTest(text=text), self.assertRaises(asb.Refusal):
+                path.write_text(text)
+                asb.load_config(path)
+        path.write_text('{"workspace": "~/w", "domains": ["x.org"], "slurm": true}')
+        self.assertEqual(asb.load_config(path)["domains"], ["x.org"])
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "the Linux front end")
+class TestRefusals(FakeHome):
+    def main(self, config: dict) -> int:
+        path = self.root / "config.json"
+        path.write_text(json.dumps({"agents": [], **config}))
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            code = asb.main(["-c", str(path), "-w", str(self.workspace), "--print-policy"])
+        self.message = stderr.getvalue()
+        return code
+
+    def test_a_host_that_cannot_sandbox_is_refused_with_its_reason(self) -> None:
+        import sandbox_linux
+
+        with mock.patch.object(sandbox_linux, "capability", side_effect=sandbox_linux.SetupError("no bwrap")):
+            self.assertEqual(self.main({}), 2)
+        self.assertIn("no bwrap", self.message)
+
+    def test_a_write_grant_that_reaches_this_tools_state_is_refused(self) -> None:
+        import sandbox_linux
+
+        state = self.home / ".local" / "state" / "agent-sandbox"
+        for patcher in (
+            mock.patch.object(asb, "STATE", state),
+            mock.patch.object(sandbox_linux, "capability", return_value=("", False)),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for writable in (self.home / ".local", state / "abc"):
+            self.assertEqual(self.main({"writable": [str(writable)]}), 2)
+            self.assertIn(str(state), self.message)
+        self.assertEqual(self.main({}), 0)
 
 
 class TestWorkspace(FakeHome):
