@@ -158,7 +158,8 @@ class TestCommand(unittest.TestCase):
             # No ports set aside: OpenCode's own private server, never the shared one.
             self.assertEqual(run("opencode", "run", "x"), "run --standalone x")
             self.assertEqual(run("opencode"), "--standalone")
-            self.assertEqual(run("opencode", "models"), "models")
+            self.assertEqual(run("opencode", "models"), "models --standalone")
+            self.assertEqual(run("opencode", "plugin", "x"), "plugin x")
             os.environ["AGENT_SANDBOX_OPENCODE_PORTS"] = str(asb.set_aside(1)[0])
             port = os.environ["AGENT_SANDBOX_OPENCODE_PORTS"]
             self.assertEqual(run("opencode", "serve", "--port", "0"), f"serve --port {port}")

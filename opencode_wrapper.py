@@ -3,7 +3,8 @@
 
     opencode_wrapper.py REAL_OPENCODE [ARGS...]
 
-OpenCode's interface and `run` talk to a server over local TCP. Where the
+OpenCode's interface, `run` and its other client commands (SERVER_COMMANDS)
+talk to a server over local TCP. Where the
 sandbox confines TCP by port (Linux without network namespaces), agent-sandbox
 sets aside a few ports (AGENT_SANDBOX_OPENCODE_PORTS) that may be bound and
 connected to. This starts `opencode serve` on a free one with a fresh
@@ -26,6 +27,8 @@ import tempfile
 import time
 
 READY_SECONDS = 30
+# Subcommands that talk to a server (they take `--server`); the interface does too.
+SERVER_COMMANDS = ("run", "mini", "models", "session", "stats", "auth", "machine", "reload", "api")
 
 
 def _free(port: int) -> bool:
@@ -83,7 +86,7 @@ def main(real: str, args: list[str]) -> int:
         os.execv(real, [real, *_serve_port(args, ports)])
     if any(a == "--server" or a.startswith("--server=") for a in args):
         os.execv(real, [real, *args])
-    if args[:1] in (["run"], ["mini"]):
+    if args[:1] and args[0] in SERVER_COMMANDS:
         at = 1
     elif not args or args[0].startswith("-") or os.path.isdir(args[0]):
         at = 0  # the interface
