@@ -2,6 +2,8 @@
 
 Run an AI coding agent (Claude Code, Codex, OpenCode) or any other command inside an operating-system sandbox, so it can work without asking you to approve each action. The sandbox, not the agent, sets the limits: the agent can read your files but write only in the folder you choose and its own state, cannot read your credentials (other than its API keys and those you pass in), and can reach only the network domains you allow. Everything it starts — shells, scripts, subagents, Slurm jobs — is inside the same boundary.
 
+It is a guard against mistakes and unauthorised actions reaching outside the work, not a defence against an agent deliberately working around it.
+
 No root, daemon or container image: one command and standard-library Python 3.9 or newer. On Linux it uses bubblewrap, Landlock and seccomp; on macOS, [`srt`](https://github.com/anthropic-experimental/sandbox-runtime).
 
 ## Install
@@ -36,11 +38,11 @@ The session starts in the current directory when that is inside the workspace, o
 
 As enforced on Linux; on macOS, `srt` enforces the same policy for files and network.
 
-- **Write:** the workspace and everything beneath it; the agents' own state (`~/.claude`, `~/.codex`, OpenCode's data); a private `/tmp`; a private cache per workspace. Nothing else, unless you add `writable` paths.
+- **Write:** the workspace and everything beneath it; the agents' own state (`~/.claude`, `~/.claude.json`, `~/.codex`, OpenCode's data); a private `/tmp`; a private cache per workspace. Nothing else, unless you add `writable` paths.
 - **Read:** everything except credentials: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.git-credentials`, `~/.config/gh`, `~/.pypirc`. Environment variables that look like credentials (`*TOKEN*`, `*SECRET*`, `*_KEY`, `AWS_*`, ...) are withheld, except the agents' own API keys and those in `pass_env`.
 - **Kept read-only,** so the agent cannot use them to run code outside the sandbox later:
   - the agents' configuration, instructions, skills, hooks, plugins and installed code, including wherever a link inside them points;
-  - for every git repository in the workspace (a folder holding `.git`, to three folders deep) or containing it, and each of its submodules and linked worktrees: its hooks (including a `core.hooksPath` folder and scripts a hook links to), the config git reads (including includes), and where its git directory points (found with git, so git must be on `PATH`);
+  - for every git repository in the workspace (a folder holding `.git`, to three folders deep) or containing it, and each of its submodules: its hooks (including a `core.hooksPath` folder and scripts a hook links to) and the config git reads (including includes; found with git, so git must be on `PATH`). A linked worktree, such as a campaign's node, is left as it is, so git can remove it: it shares its repository's hooks and config, except a relative `core.hooksPath` (husky's, say), which names the worktree's own copy;
   - the agents' project settings (`.claude/`, `.mcp.json`, `.codex/`, `.opencode/`, `opencode.json`) at the workspace's root and each repository's root.
 
   A write grant that would reach this tool, an agent's command, the Python that runs them, the configuration file or this tool's own state is refused.
@@ -87,22 +89,19 @@ If your shell's startup files put another folder first on `PATH`, end them with 
 [ -n "$AGENT_SANDBOX_BIN" ] && PATH="$AGENT_SANDBOX_BIN:$PATH"
 ```
 
-Claude Code asks you to trust the folder each session, because `~/.claude.json` (which can define commands it runs) is read-only.
-
 ## Using it with other tools
 
 Inside, `SANDBOX_RUNTIME=1` is set. Run a tool that has its own sandbox with that sandbox off: sandboxes do not nest, and the outer one confines it. Orchestration that launches further agents (subagents, delegates, tmux sessions) works, and they are inside too. On Linux, tmux servers started inside are private to the session; on macOS the policy allows no Unix sockets, so tmux does not start inside.
 
+To run a long-lived orchestrator, such as a campaign or plan of the project-manager toolkit with no sandbox in its brief, start `agent-sandbox` with no command and run the orchestrator in that shell; restart it there too, so the sessions it started stay reachable. They belong to this sandbox: once it ends they lose their network and cannot be reached, so end them first. On a remote host, run `agent-sandbox` inside tmux so a lost connection does not end it. Put every folder it writes (the repository, its worktrees, the campaign's records and results) in the workspace or `writable`, and the model hosts of any other harness in `domains`. Git cannot write a repository's config inside, so a setting it needs there, such as the `extensions.worktreeConfig` a sparse checkout needs, is made once outside.
+
 ## Limits
 
-- **What the agent writes is untrusted outside the sandbox.** A script, Makefile or virtual environment it leaves in the workspace runs with your full rights if you run it later, as does anything a protected hook runs from the workspace (such as the `pre-commit` framework's `.pre-commit-config.yaml`).
-- **Only what exists when a session starts is protected.** The agent can create a repository anywhere in the workspace, even inside an existing one, and git run in that folder later uses its hooks and config. A repository it renames and replaces, a submodule or worktree it adds or initialises, a bare repository, or a project settings file (`.mcp.json`, `opencode.json`) it creates where none existed is not protected either.
-- **A protected path that is itself a symbolic link** (such as `~/.claude/settings.json` linked from a dotfiles folder) keeps its target read-only, but the agent can replace the link with a file of its own, which tools outside the sandbox then read. Keep such configuration as real files, or check the links after a session.
-- **Agent state is writable.** Transcripts and memory are read as context by later sessions, including unsandboxed ones. New top-level files in `~/.claude` are writable: keep hook and status-line scripts in `~/.claude/hooks`, or outside the agent's home.
-- **Credentials the agent needs are readable.** An allowed domain that accepts uploads is a way to send data out, so allow only what the work needs.
-- **Linux without network namespaces:** Landlock confines TCP by port, not address, so the proxy's port and, when OpenCode is available, the eight set aside for its servers (random per session) are open to any host and can be listened on; and socket files outside the hidden locations can be connected to, such as a service's socket in the workspace. With network namespaces (detected automatically), the sandbox has its own network and the proxy is its only way out; socket files remain as above. Ask your administrators whether network namespaces can be enabled.
-- On Linux, `/tmp` inside is memory-backed and discarded at exit, so put large files in the workspace. On macOS the session's temp directory is kept with its state.
-- On Linux, protected paths that do not exist yet are created empty first (`{}` for JSON, folders empty), so the agent cannot create them with content: for example `~/.claude/agents/`, a project's `.claude/`, or a git directory's `commondir`, naming the directory itself. Git then ignores that repository's `core.worktree` and `core.bare`, which matters only when it is reached with `--git-dir`, and `git count-objects -v` reports some of its files as garbage.
+- **Protection is set when a session starts.** A repository, submodule, worktree or project settings file the agent creates during a session is not protected, nor is a bare repository; repositories are found to three folders deep.
+- **Inside, git cannot write what is protected:** `git config` on a repository, or a first `git sparse-checkout` (which writes `extensions.worktreeConfig`), fails.
+- **Linux without network namespaces:** Landlock confines TCP by port, not address, so the proxy's port and, when OpenCode is available, the eight ports set aside for its servers are open to any host and can be listened on. With network namespaces (detected automatically) the proxy is the only way out. Either way, socket files outside the hidden locations can be connected to. Ask your administrators whether network namespaces can be enabled.
+- On Linux, `/tmp` inside is memory-backed and discarded at exit; on macOS the session's temp directory is kept with its state.
+- On Linux, protected paths that do not exist yet are created empty first (`{}` for JSON), so the agent cannot create them with content: for example `~/.claude/agents/` or a project's `.claude/`.
 
 Each workspace's session policies, denied-connection log, cache, macOS temp directory and Slurm job list are in `~/.local/state/agent-sandbox/<id>/`.
 

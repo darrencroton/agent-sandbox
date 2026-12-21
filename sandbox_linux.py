@@ -352,11 +352,17 @@ class Plan:
                 if key == "denyWrite" and not paths:
                     paths = self._placeholder(entry, write_roots)
                 operations += [(path.count("/"), order, path) for path in paths]
-        masked: list[str] = list(hidden)  # private or hidden; allowRead re-exposes a path beneath any of these
-        host_writes = [p for p in self.write if p not in ("/dev", "/tmp")]  # host folders bound writable
+        denied_dirs: list[str] = list(hidden)  # allowRead re-exposes a path beneath any of these
+        masked: list[str] = list(hidden)  # every mask, files too: what a deny-write bind must not show
+        # Host folders bound writable; a job's scratch is bound before the policy's masks, so one beneath
+        # a deny-read path is hidden.
+        policy_masks = [path for _depth, order, path in operations if order == 0]
+        host_writes = [
+            p for p in self.write if p not in ("/dev", "/tmp") and not any(_under(p, m) for m in policy_masks)
+        ]
         for _depth, order, path in sorted(set(operations)):
             is_dir = os.path.isdir(path)
-            if order == 1 and not any(_under(path, d) for d in masked):
+            if order == 1 and not any(_under(path, d) for d in denied_dirs):
                 continue  # readable already: no bind
             uncovers = [h for h in hidden if _under(h, path)] if order else []  # a deny-read mask only hides
             if uncovers and (order == 3 or path == cwd):
@@ -374,6 +380,8 @@ class Plan:
             if order == 0:
                 self.binds += ["--tmpfs", path] if is_dir else ["--ro-bind", "/dev/null", path]
                 masked.append(path)
+                if is_dir:
+                    denied_dirs.append(path)
             elif order == 1:
                 self.binds += ["--ro-bind", path, path]
             elif order == 2:

@@ -64,6 +64,7 @@ class TestPolicy(FakeHome):
         home = str(self.home)
         self.assertIn(str(self.workspace), fs["allowWrite"])
         self.assertIn(f"{home}/.claude", fs["allowWrite"])
+        self.assertIn(f"{home}/.claude.json", fs["allowWrite"])  # Claude's own state: trust, MCP servers
         for path in (f"{home}/.claude/settings.json", f"{home}/.claude/skills", str(self.checkout)):
             self.assertIn(path, fs["denyWrite"])
         self.assertIn(f"{home}/.ssh", fs["denyRead"])
@@ -88,47 +89,39 @@ class TestPolicy(FakeHome):
         self.assertIn(f"{repo}/.githooks/", self.create)
         self.assertIn(str(self.workspace / "local.cfg"), self.create)
 
-    def test_submodule_and_worktree_git_directories_are_protected_too(self) -> None:
+    def test_submodules_hooks_and_config_and_linked_scripts_are_protected(self) -> None:
         git = self.workspace / "repo" / ".git"
-        submodule, nested, worktree = git / "modules" / "libs" / "sub", git / "modules" / "a", git / "worktrees" / "wt"
-        for directory in (submodule / "hooks", nested / "modules" / "b", worktree):
+        submodule, nested = git / "modules" / "libs" / "sub", git / "modules" / "a"
+        for directory in (submodule / "hooks", nested / "modules" / "b"):
             directory.mkdir(parents=True)
-        for path in (submodule / "HEAD", nested / "HEAD", nested / "modules" / "b" / "HEAD", worktree / "commondir"):
+        for path in (submodule / "HEAD", nested / "HEAD", nested / "modules" / "b" / "HEAD"):
             path.write_text("")
         hook = self.workspace / "repo" / "scripts" / "pre-commit"  # a hook linked to a script in the workspace
         hook.parent.mkdir()
         hook.write_text("")
         (git / "hooks" / "pre-commit").symlink_to(hook)
         fs = self.policy()
-        for path in (
-            git / "commondir",
-            hook,
-            submodule / "hooks",
-            submodule / "config",
-            submodule / "commondir",
-            nested / "modules" / "b" / "config",
-            worktree / "commondir",
-            worktree / "config.worktree",
-            worktree / "gitdir",
-        ):
+        for path in (hook, submodule / "hooks", submodule / "config", nested / "modules" / "b" / "config"):
             self.assertIn(str(path), fs["denyWrite"])
-        # Missing ones are made: a hooks folder empty, a `commondir` naming its own directory.
-        self.assertIn(f"{nested}/hooks/", self.create)
-        self.assertIn(f"{git}/commondir", self.create)
+        self.assertIn(f"{nested}/hooks/", self.create)  # a missing hooks folder is made, empty
 
-    def test_a_hidden_worktrees_hooks_and_a_shared_hooks_folders_links_are_protected(self) -> None:
-        repo, shared = self.workspace / "repo", self.root / "shared-hooks"
+    def test_a_linked_worktree_is_left_removable_and_a_shared_hooks_folders_links_are_protected(self) -> None:
+        repo, shared, node = self.workspace / "repo", self.root / "shared-hooks", self.workspace / "nodes" / "n1"
         shared.mkdir()
         script = repo / "check.sh"
         script.write_text("")
         (shared / "pre-commit").symlink_to(script)
         subprocess.run(["git", "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "x"], check=True, env=GIT_ID)
-        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", str(repo / ".worktrees" / "x")], check=True)
-        subprocess.run(["git", "-C", str(repo), "config", "core.hooksPath", ".githooks"], check=True)
-        deny = self.policy()["denyWrite"]
-        self.assertIn(str(repo / ".worktrees" / "x" / ".githooks"), deny)  # where git looks in that checkout
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", str(node)], check=True)
         subprocess.run(["git", "-C", str(repo), "config", "core.hooksPath", str(shared)], check=True)
-        self.assertIn(str(script), self.policy()["denyWrite"])
+        fs = self.policy()
+        self.assertIn(str(script), fs["denyWrite"])
+        # Nothing in the worktree or its git directory is mounted, so `git worktree remove` works inside.
+        self.assertEqual([p for p in fs["denyWrite"] if p.startswith((str(node), f"{repo}/.git/worktrees"))], [])
+        # A submodule's checkout, whose `.git` file names a directory under `modules/`, is a repository.
+        (repo / "sub" / ".claude").mkdir(parents=True)
+        (repo / "sub" / ".git").write_text("gitdir: ../.git/modules/sub\n")
+        self.assertIn(str(repo / "sub" / ".claude"), self.policy()["denyWrite"])
 
     def test_a_workspace_inside_a_repository_protects_the_hooks_and_config_git_reads_from_it(self) -> None:
         repo = self.home / "project"
@@ -174,8 +167,6 @@ class TestPolicy(FakeHome):
         # Folders missing above an entry are made too, but only inside a write grant.
         asb.ensure_exists([f"{self.workspace}/tools/git/hooks/", f"{self.root}/elsewhere/x/"], [self.workspace])
         self.assertTrue((self.workspace / "tools" / "git" / "hooks").is_dir())
-        asb.ensure_exists([f"{self.workspace}/repo/.git/commondir"], [self.workspace])
-        self.assertEqual((self.workspace / "repo" / ".git" / "commondir").read_text(), ".\n")
         self.assertFalse((self.root / "elsewhere").exists())
 
     def test_a_malformed_configuration_is_refused(self) -> None:

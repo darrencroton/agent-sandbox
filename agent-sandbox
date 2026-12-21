@@ -54,9 +54,8 @@ STATE = Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state").expanduser() 
 AGENTS: dict[str, dict[str, Any]] = {
     "claude": {
         "domains": ["api.anthropic.com", "platform.claude.com"],
-        "state": ["~/.claude/"],
+        "state": ["~/.claude/", "~/.claude.json"],  # Claude rewrites the latter in place when it cannot replace it
         "config": [
-            "~/.claude.json",
             "~/.claude/settings.json",
             "~/.claude/CLAUDE.md",
             "~/.claude/*.sh",
@@ -214,14 +213,16 @@ def protected(entries: list[str]) -> list[str]:
 
 def scan_workspace(workspace: Path, project: list[str]) -> tuple[list[str], list[str], list[str]]:
     """What to pin, protect and create for the workspace (scanned to
-    SCAN_DEPTH). Each repository's `.git` is bound on itself, so it cannot be
-    renamed away. Kept read-only, wherever they are: in its git directory and
-    those inside it (`_inner_git_dirs`), the hooks (with what they link to),
-    config, `commondir` and `config.worktree`; for each repository, linked
-    worktree checkout and a repository the workspace lies in, the hooks
-    folder and every config file git reads; a worktree's `.git` file; and at
-    each of those roots, the agents' project configuration. Returns (write,
-    deny, missing to create)."""
+    SCAN_DEPTH), so that a mistake inside cannot change what git or an agent
+    runs later outside. Each repository's `.git` folder is bound on itself,
+    so it cannot be renamed away. Kept read-only: the hooks (with the scripts
+    they link to) and config of each repository's git directory and of each
+    submodule's within it; for each repository and one the workspace lies
+    in, the hooks folder and every config file git reads; and at the
+    workspace and each repository's root, the agents' project configuration.
+    A submodule's checkout counts as a repository; a linked worktree (such
+    as a campaign's node) is left as it is, so git can remove it. Returns
+    (write, deny, missing to create)."""
     write: list[str] = []
     deny: list[str] = []
     create: list[str] = []
@@ -233,30 +234,16 @@ def scan_workspace(workspace: Path, project: list[str]) -> tuple[list[str], list
         except OSError:
             return
         for entry in entries:
-            if entry.name == ".git":
+            if entry.name == ".git" and not entry.is_dir(follow_symlinks=False):
+                if not _linked_worktree(entry.path):
+                    roots.append(directory)  # a submodule's checkout, say: its git directory is elsewhere
+            elif entry.name == ".git":
                 roots.append(directory)
-                if entry.is_dir(follow_symlinks=False):
-                    write.append(entry.path)
-                    modules, worktrees = _inner_git_dirs(entry.path)
-                    for git_dir in [entry.path, *modules]:
-                        # A `commondir` file would send git to config and hooks elsewhere: one is made, naming
-                        # the directory itself (as when there is none), so that it can be kept read-only.
-                        deny.extend([*protected([f"{git_dir}/hooks"]), f"{git_dir}/config", f"{git_dir}/commondir"])
-                        for name in ("hooks/", "commondir"):
-                            if not os.path.lexists(f"{git_dir}/{name.rstrip('/')}"):
-                                create.append(f"{git_dir}/{name}")
-                    # Empty if missing, as few have one. A worktree's `commondir` names the config and hooks
-                    # it uses, and `gitdir` its checkout, which the scan may not reach: a root of its own.
-                    deny.extend(f"{git_dir}/config.worktree" for git_dir in modules)
-                    for git_dir in worktrees:
-                        deny.extend(f"{git_dir}/{name}" for name in ("commondir", "config.worktree", "gitdir"))
-                        try:
-                            git_file = os.path.join(git_dir, Path(f"{git_dir}/gitdir").read_text().rstrip("\n"))
-                        except OSError:
-                            continue
-                        roots.append(os.path.dirname(os.path.normpath(git_file)))
-                else:
-                    deny.append(entry.path)
+                write.append(entry.path)
+                for git_dir in [entry.path, *_submodule_git_dirs(entry.path)]:
+                    deny.extend([*protected([f"{git_dir}/hooks"]), f"{git_dir}/config"])
+                    if not os.path.lexists(f"{git_dir}/hooks"):
+                        create.append(f"{git_dir}/hooks/")
             elif depth < SCAN_DEPTH and entry.is_dir(follow_symlinks=False) and not entry.name.startswith("."):
                 if entry.name not in ("node_modules", "__pycache__"):
                     scan(entry.path, depth + 1)
@@ -264,14 +251,12 @@ def scan_workspace(workspace: Path, project: list[str]) -> tuple[list[str], list
     scan(str(workspace), 0)
     for root in dict.fromkeys(roots):
         files, hooks = _git_config(root)
-        # Wherever they are: a worktree's checkout may be in a write grant other than the workspace, and the
-        # scripts a hook links to may be anywhere. What is missing is made only where a write grant could.
+        # Wherever they are: the scripts a hook links to may be in the workspace. What is missing is made
+        # only where a write grant could.
         deny += [*files, *protected([hooks] if hooks else [])]
         create += [f for f in files if not os.path.exists(f)]
         if hooks and not os.path.exists(hooks):
             create.append(hooks + "/")
-        if os.path.isfile(os.path.join(root, ".git")):  # a worktree's link to its git directory
-            deny.append(os.path.join(root, ".git"))
         for name in project:
             path = os.path.join(root, name.rstrip("/"))
             if os.path.lexists(path):
@@ -282,26 +267,26 @@ def scan_workspace(workspace: Path, project: list[str]) -> tuple[list[str], list
     return write, deny, create
 
 
-def _inner_git_dirs(git_dir: str) -> tuple[list[str], list[str]]:
-    """The git directories inside `git_dir`, which git uses with their own
-    config and hooks: each submodule's under `modules/` (its name a path,
-    nested submodules within it) and each linked worktree's under
-    `worktrees/`. Returns (submodules', worktrees')."""
-    modules: list[str] = []
-    worktrees: list[str] = []
-    pending = [git_dir]
-    while pending:
-        current = pending.pop()
-        try:
-            worktrees += [e.path for e in os.scandir(f"{current}/worktrees") if e.is_dir(follow_symlinks=False)]
-        except OSError:
-            pass
-        for directory, dirs, files in os.walk(f"{current}/modules"):
-            if "HEAD" in files:  # a submodule's git directory
-                modules.append(directory)
-                pending.append(directory)
-                dirs[:] = []
-    return modules, worktrees
+def _linked_worktree(git_file: str) -> bool:
+    """Whether a `.git` file is a linked worktree's: it names a directory
+    under its repository's `worktrees/`."""
+    try:
+        target = Path(git_file).read_text(encoding="utf-8", errors="replace").partition("gitdir:")[2].strip()
+    except OSError:
+        return False
+    return os.path.basename(os.path.dirname(os.path.normpath(target))) == "worktrees"
+
+
+def _submodule_git_dirs(git_dir: str) -> list[str]:
+    """The git directory of each submodule under `git_dir`'s `modules/`
+    (its name a path, nested submodules within it), which git uses with its
+    own config and hooks."""
+    found: list[str] = []
+    for directory, dirs, files in os.walk(f"{git_dir}/modules"):
+        if "HEAD" in files:  # a submodule's git directory: its own `modules/` holds its submodules
+            found.append(directory)
+            dirs[:] = [d for d in dirs if d == "modules"]
+    return found
 
 
 def _git(root: str, *args: str) -> str:
@@ -336,9 +321,6 @@ def _git_config(root: str) -> tuple[list[str], str | None]:
         key, _, value = item.partition("\n")
         if key == "core.hookspath":
             hooks = os.path.normpath(os.path.join(top, os.path.expanduser(value)))
-        elif key == "extensions.worktreeconfig" and value.lower() in ("true", "yes", "on", "1"):
-            if os.path.isdir(os.path.join(top, ".git")):
-                files.append(os.path.join(top, ".git", "config.worktree"))
         elif re.fullmatch(r"include(if\..*)?\.path", key):
             files.append(os.path.normpath(os.path.join(os.path.dirname(source), os.path.expanduser(value))))
     return list(dict.fromkeys(files)), hooks
@@ -347,8 +329,8 @@ def _git_config(root: str) -> tuple[list[str], str | None]:
 def ensure_exists(entries: list[str], writable: list[Path]) -> None:
     """On Linux a read-only mount needs its path to exist: make each missing
     protected entry (a path, not a pattern) that a write grant would let the
-    agent create, empty (`{}` for JSON, `.` for git's `commondir`), with any
-    folders missing above it, so the agent cannot create it with content."""
+    agent create, empty (`{}` for JSON), with any folders missing above it,
+    so the agent cannot create it with content."""
     roots = [os.path.realpath(w) for w in writable]
     for entry in entries:
         path = os.path.abspath(entry.rstrip("/"))
@@ -362,12 +344,7 @@ def ensure_exists(entries: list[str], writable: list[Path]) -> None:
             continue
         target = os.path.join(real, os.path.relpath(path, existing))
         os.makedirs(os.path.dirname(target), exist_ok=True)
-        if os.path.basename(target) == "commondir":
-            content = b".\n"  # git's own directory, as when there is none
-        elif target.endswith(".json"):
-            content = b"{}\n"
-        else:
-            content = b""
+        content = b"{}\n" if target.endswith(".json") else b""
         try:
             if entry.endswith("/"):
                 os.mkdir(target)
@@ -643,8 +620,14 @@ def main(argv: list[str]) -> int:
             return 0
         for directory in (state, *private):
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        for directory in (d for name in agents for d in AGENTS[name]["state"] if d.endswith("/")):
-            _path(directory).mkdir(parents=True, exist_ok=True)  # an agent's first session needs its home
+        for entry in (e for name in agents for e in AGENTS[name]["state"]):
+            path = _path(entry.rstrip("/"))  # an agent's first session needs its home, and its state file
+            if entry.endswith("/"):
+                path.mkdir(parents=True, exist_ok=True)
+            elif not os.path.lexists(path):  # private, as the agent makes it: it can hold MCP credentials
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write("{}\n")
         write_paths = [e["path"] if isinstance(e, dict) else e for e in policy["filesystem"]["allowWrite"]]
         if LINUX:
             ensure_exists(create, [Path(p) for p in write_paths])
