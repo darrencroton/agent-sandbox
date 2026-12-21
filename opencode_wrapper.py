@@ -3,8 +3,8 @@
 
     opencode_wrapper.py REAL_OPENCODE [ARGS...]
 
-OpenCode's interface, `run` and its other client commands (SERVER_COMMANDS)
-talk to a server over local TCP. Where the
+OpenCode's interface, `run` and its other client commands (SERVER_COMMANDS,
+SERVER_GROUPS) talk to a server over local TCP. Where the
 sandbox confines TCP by port (Linux without network namespaces), agent-sandbox
 sets aside a few ports (AGENT_SANDBOX_OPENCODE_PORTS) that may be bound and
 connected to. This starts `opencode serve` on a free one with a fresh
@@ -27,8 +27,19 @@ import tempfile
 import time
 
 READY_SECONDS = 30
-# Subcommands that talk to a server (they take `--server`); the interface does too.
-SERVER_COMMANDS = ("run", "mini", "models", "session", "stats", "auth", "machine", "reload", "api")
+# Client commands, which take `--server` and get a fresh private server (the
+# interface does too); a group's are its subcommands. Commands that act on a
+# server already running (`reload`, `machine`, `debug heap-dump`) pass through:
+# give them `--server`. Flags that take no value may come before a command.
+FLAGS = ("--standalone", "--auto", "--print-logs", "--continue", "--wizard")
+SERVER_COMMANDS = ("run", "mini", "models", "stats", "api", "login")
+SERVER_GROUPS = {
+    "auth": ("list", "login", "logout", "export", "import", "switch"),
+    "session": ("list", "delete", "export", "import"),
+    "mcp": ("list", "auth", "logout"),
+    "plugin": ("list", "check", "update"),
+    "debug": ("agents", "config"),
+}
 
 
 def _free(port: int) -> bool:
@@ -80,19 +91,33 @@ def _start(real: str, port: int, env: dict[str, str], log) -> subprocess.Popen |
     return None
 
 
+def _skip(args: list[str], i: int) -> int:
+    """The index of the first word at or after `i` that is not one of FLAGS."""
+    while i < len(args) and args[i] in FLAGS:
+        i += 1
+    return i
+
+
 def main(real: str, args: list[str]) -> int:
     ports = [int(p) for p in os.environ.get("AGENT_SANDBOX_OPENCODE_PORTS", "").split(",") if p]
     if args[:1] == ["serve"] and ports:
         os.execv(real, [real, *_serve_port(args, ports)])
-    if any(a == "--server" or a.startswith("--server=") for a in args):
+    end = args.index("--") if "--" in args else len(args)  # after `--`, words are text
+    options = args[:end]
+    if any(a in ("--help", "-h") or a == "--server" or a.startswith("--server=") for a in options):
         os.execv(real, [real, *args])
-    if args[:1] and args[0] in SERVER_COMMANDS:
-        at = 1
-    elif not args or args[0].startswith("-") or os.path.isdir(args[0]):
+    given = args
+    args = [a for a in options if a != "--standalone"] + args[end:]
+    word = _skip(args, 0)
+    group = SERVER_GROUPS.get(args[word], ()) if word < len(args) else ()
+    if word < len(args) and args[word] in SERVER_COMMANDS:
+        at = word + 1
+    elif group and _skip(args, word + 1) < len(args) and args[_skip(args, word + 1)] in group:
+        at = _skip(args, word + 1) + 1
+    elif word == len(args) or args[word].startswith("-") or os.path.isdir(args[word]):
         at = 0  # the interface
     else:  # another subcommand, as given
-        os.execv(real, [real, *args])
-    args = [a for a in args if a != "--standalone"]
+        os.execv(real, [real, *given])
     if not ports:
         os.execv(real, [real, *args[:at], "--standalone", *args[at:]])
 

@@ -159,7 +159,11 @@ class TestCommand(unittest.TestCase):
             self.assertEqual(run("opencode", "run", "x"), "run --standalone x")
             self.assertEqual(run("opencode"), "--standalone")
             self.assertEqual(run("opencode", "models"), "models --standalone")
-            self.assertEqual(run("opencode", "plugin", "x"), "plugin x")
+            self.assertEqual(run("opencode", "mcp", "list"), "mcp list --standalone")
+            self.assertEqual(run("opencode", "session", "--standalone", "list"), "session list --standalone")
+            self.assertEqual(run("opencode", "run", "--", "Explain", "--help"), "run --standalone -- Explain --help")
+            for passed in (("plugin", "add", "x"), ("reload",), ("--print-logs", "reload"), ("models", "--help")):
+                self.assertEqual(run("opencode", *passed), " ".join(passed))
             os.environ["AGENT_SANDBOX_OPENCODE_PORTS"] = str(asb.set_aside(1)[0])
             port = os.environ["AGENT_SANDBOX_OPENCODE_PORTS"]
             self.assertEqual(run("opencode", "serve", "--port", "0"), f"serve --port {port}")
