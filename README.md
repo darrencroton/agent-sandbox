@@ -37,7 +37,7 @@ The workspace is the `-w` folder, else `workspace` from the configuration, else 
 
 A known agent started by `agent-sandbox` gets its own approval prompts and sandbox turned off: `--permission-mode bypassPermissions` for Claude Code, `--dangerously-bypass-approvals-and-sandbox` for Codex, `--auto` for OpenCode. `--ask` keeps them on.
 
-However it is started inside (by you, a shell or a toolkit), Codex runs without its shared background server (`--no-daemon`) and with the workspace's projects trusted for the session, because it cannot save that decision; OpenCode runs with a private server (`--standalone`), not the shared one outside. Read-only wrappers first on `PATH` add these. If your shell's startup files put another folder first, add this as their last line so a shell inside finds the wrappers:
+However it is started inside (by you, a shell or a toolkit), Codex runs without its shared background server (`--no-daemon`) and with the workspace's projects trusted for the session, because it cannot save that decision; OpenCode runs with a private server inside, never the shared one outside: on Linux without network namespaces, `opencode serve` on one of eight ports set aside for the session (with a fresh password, since a login node's loopback is shared), stopped when OpenCode exits; elsewhere its own `--standalone` server. Read-only wrappers first on `PATH` add these. If your shell's startup files put another folder first, add this as their last line so a shell inside finds the wrappers:
 
 ```sh
 [ -n "$AGENT_SANDBOX_BIN" ] && PATH="$AGENT_SANDBOX_BIN:$PATH"
@@ -66,7 +66,7 @@ Optional, in `~/.config/agent-sandbox/config.json`:
 - `hidden` / `readable`: hide more paths, or un-hide one of the defaults.
 - `pass_env`: credential-like environment variables to pass in.
 - `agents`: whose domains and state to include (default: each of `claude`, `codex`, `opencode` found on `PATH`).
-- `local_binding`: let the agent use local TCP. OpenCode needs it. It is on for OpenCode automatically only on Linux with network namespaces, where the sandbox has its own loopback. Elsewhere it also reaches services listening on the host (macOS) or every TCP destination past the domain allowlist (Linux without network namespaces), so OpenCode is refused until you set it to `true`.
+- `local_binding`: let the agent use any local TCP. On Linux, OpenCode does not need it (it has its own network or the set-aside ports). On Linux without network namespaces it opens every TCP destination, past the domain allowlist. On macOS OpenCode needs it, and it also reaches services listening on the computer, so OpenCode is refused there until you set it to `true`.
 
 `--print-policy` shows the policy a session would get, without running anything.
 
@@ -79,7 +79,7 @@ Inside, `SANDBOX_RUNTIME=1` is set. A tool that has its own sandbox should be ru
 - **What the agent writes is untrusted outside the sandbox.** A script, Makefile or virtual environment it leaves in the workspace runs with your full rights if you run it later. Repositories and project settings that exist when a session starts are protected (to three folders deep); a repository the agent creates, or one it renames and replaces, is not, nor is a project settings file (`.mcp.json`, `opencode.json`) it creates where none existed.
 - **Agent state is writable.** Transcripts and memory are read as context by later sessions, including unsandboxed ones. New top-level files in `~/.claude` are writable; keep hook and status-line scripts in `~/.claude/hooks`, or outside the agent's home.
 - **Credentials the agent needs are readable.** An allowed domain that accepts uploads is a way to send data out, so allow only what the work needs.
-- **Linux without network namespaces:** Landlock confines TCP by port, not address, so the proxy's port number (random per session) is also open to any host, and socket files outside the hidden locations can be connected to, such as a service's socket in the workspace. With network namespaces (detected automatically), the sandbox has its own network and the proxy is its only way out over the network; socket files remain as above. Ask your administrators whether network namespaces can be enabled.
+- **Linux without network namespaces:** Landlock confines TCP by port, not address, so the proxy's port number and, when OpenCode is available, the eight set aside for its servers (random per session) are also open to any host, and can be listened on, and socket files outside the hidden locations can be connected to, such as a service's socket in the workspace. With network namespaces (detected automatically), the sandbox has its own network and the proxy is its only way out over the network; socket files remain as above. Ask your administrators whether network namespaces can be enabled.
 - Claude Code asks you to trust the folder each session, because `~/.claude.json` (which can define commands it runs) is read-only.
 - On Linux, `/tmp` inside is memory-backed and discarded at exit; put large files in the workspace. On macOS the session's temp directory is kept with its state.
 - On Linux, protected entries that do not exist yet are created empty first (`{}` for JSON, folders empty), so the agent cannot create them with content: for example `~/.claude/agents/` or a project's `.claude/`.

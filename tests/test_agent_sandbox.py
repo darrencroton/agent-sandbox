@@ -7,7 +7,6 @@ import importlib.util
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,8 +17,6 @@ _loader = importlib.machinery.SourceFileLoader("agent_sandbox", str(_SCRIPT))
 _spec = importlib.util.spec_from_loader("agent_sandbox", _loader)
 asb = importlib.util.module_from_spec(_spec)
 _loader.exec_module(asb)
-sys.path.insert(0, str(_SCRIPT.parent))
-import sandbox_linux  # noqa: E402
 
 
 class FakeHome(unittest.TestCase):
@@ -126,6 +123,8 @@ class TestCommand(unittest.TestCase):
             ("codex", "exec", "x"): ["codex", "--dangerously-bypass-approvals-and-sandbox", "exec"],
             ("opencode", "run", "x"): ["opencode", "run", "--auto", "x"],
             ("opencode",): ["opencode", "--auto"],
+            ("opencode", "mini"): ["opencode", "mini", "--auto"],
+            ("opencode", "serve", "--port", "0"): ["opencode", "serve", "--port", "0"],
         }
         for command, prefix in cases.items():
             with self.subTest(command=command):
@@ -144,26 +143,36 @@ class TestCommand(unittest.TestCase):
         for name in ("codex", "opencode"):
             (fake / name).write_text('#!/bin/sh\necho "$@"\n')
             (fake / name).chmod(0o755)
-        with mock.patch.dict(os.environ, {"PATH": f"{fake}:/usr/bin:/bin", "AGENT_SANDBOX_CODEX_TRUST": "T"}):
+        environ = {
+            "PATH": f"{fake}:/usr/bin:/bin",
+            "AGENT_SANDBOX_CODEX_TRUST": "T",
+            "AGENT_SANDBOX_OPENCODE_PORTS": "",
+        }
+        with mock.patch.dict(os.environ, environ):
             asb.write_wrappers(directory / "bin", ["codex", "opencode"])
             run = lambda *a: subprocess.run(
                 [str(directory / "bin" / a[0]), *a[1:]], capture_output=True, text=True
             ).stdout.strip()  # noqa: E731
             self.assertEqual(run("codex", "exec", "x"), "--no-daemon -c T exec x")
             self.assertEqual(run("codex", "--no-daemon", "x"), "--no-daemon x")
+            # No ports set aside: OpenCode's own private server, never the shared one.
             self.assertEqual(run("opencode", "run", "x"), "run --standalone x")
             self.assertEqual(run("opencode"), "--standalone")
-        self.assertEqual(asb.command_line(["make"], [], ask=False)[0], ["make"])
+            self.assertEqual(run("opencode", "models"), "models")
+            os.environ["AGENT_SANDBOX_OPENCODE_PORTS"] = str(asb.set_aside(1)[0])
+            port = os.environ["AGENT_SANDBOX_OPENCODE_PORTS"]
+            self.assertEqual(run("opencode", "serve", "--port", "0"), f"serve --port {port}")
+            self.assertEqual(run("opencode", "serve", "--port=4096"), "serve --port=4096")
 
-    def test_loopback_takes_consent_unless_the_sandbox_has_its_own_network(self) -> None:
-        with mock.patch.object(sandbox_linux, "capability", return_value=("", False)):
+    def test_loopback_is_own_network_or_set_aside_ports_on_linux_and_consent_on_macos(self) -> None:
+        with mock.patch.object(asb, "LINUX", True):
+            self.assertTrue(asb.local_binding({}, ["opencode"], netns=True))
+            self.assertFalse(asb.local_binding({}, ["opencode"], netns=False))  # set-aside ports instead
+        with mock.patch.object(asb, "LINUX", False):
             with self.assertRaises(asb.Refusal):
-                asb.local_binding({}, ["opencode"])
-            self.assertTrue(asb.local_binding({"local_binding": True}, ["opencode"]))
-        if asb.LINUX:
-            with mock.patch.object(sandbox_linux, "capability", return_value=("", True)):
-                self.assertTrue(asb.local_binding({}, ["opencode"]))
-        self.assertFalse(asb.local_binding({}, ["claude"]))
+                asb.local_binding({}, ["opencode"], netns=False)
+        self.assertTrue(asb.local_binding({"local_binding": True}, ["opencode"], netns=False))
+        self.assertFalse(asb.local_binding({}, ["claude"], netns=False))
 
 
 if __name__ == "__main__":

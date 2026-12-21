@@ -151,11 +151,14 @@ def _syscall(number: int, *args: Any) -> int:
     return result
 
 
-def apply_landlock(read: list[str], write: list[str], sockdirs: list[str], tcp_ports: list[int] | None) -> None:
+def apply_landlock(
+    read: list[str], write: list[str], sockdirs: list[str], tcp_ports: list[int] | None, local_ports: list[int] = ()
+) -> None:
     """Restrict this process: read and execute beneath `read`, everything
     beneath `write`, list and make or remove sockets in `sockdirs`; TCP
-    connect only to `tcp_ports` and no bind (None: TCP unrestricted); and no
-    signal or abstract-socket contact outside the sandbox."""
+    connect only to `tcp_ports`, and bind and connect only on `local_ports`
+    (None: TCP unrestricted); and no signal or abstract-socket contact
+    outside the sandbox."""
     create, add, restrict = _NR[os.uname().machine]
     attr = _RulesetAttr(
         FS_ALL, 0 if tcp_ports is None else NET_BIND_TCP | NET_CONNECT_TCP, SCOPE_ABSTRACT_UNIX | SCOPE_SIGNAL
@@ -176,9 +179,13 @@ def apply_landlock(read: list[str], write: list[str], sockdirs: list[str], tcp_p
                 _syscall(add, ruleset, 1, ctypes.byref(rule), 0)  # LANDLOCK_RULE_PATH_BENEATH
             finally:
                 os.close(fd)
-        for port in tcp_ports or ():
-            rule = _NetAttr(NET_CONNECT_TCP, port)
-            _syscall(add, ruleset, 2, ctypes.byref(rule), 0)  # LANDLOCK_RULE_NET_PORT
+        if tcp_ports is not None:
+            ports = [(NET_CONNECT_TCP, p) for p in tcp_ports] + [
+                (NET_BIND_TCP | NET_CONNECT_TCP, p) for p in local_ports
+            ]
+            for access, port in ports:
+                rule = _NetAttr(access, port)
+                _syscall(add, ruleset, 2, ctypes.byref(rule), 0)  # LANDLOCK_RULE_NET_PORT
         if _libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
             raise OSError(ctypes.get_errno(), "PR_SET_NO_NEW_PRIVS failed")
         _syscall(restrict, ruleset, 0)
@@ -820,6 +827,12 @@ class Services:
         return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result(30)
 
     def stop(self) -> None:
+        # Connections still open at exit are abandoned, not reported; anything else still is.
+        def quiet(loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+            if not str(context.get("message", "")).startswith("Task was destroyed but it is pending"):
+                loop.default_exception_handler(context)
+
+        self.loop.call_soon_threadsafe(self.loop.set_exception_handler, quiet)
         self.loop.call_soon_threadsafe(self.loop.stop)
 
 
@@ -899,6 +912,8 @@ def launch(policy_path: Path, command: list[str], *, job: dict[str, str] | None 
             "write": plan.write,
             "sockdirs": plan.sockdirs,
             "tcp_ports": tcp_ports,
+            # A local server's own ports (`localPorts`): where the port rule is the boundary, one port each.
+            "local_ports": [int(p) for p in policy.get("localPorts", [])],
             "relay": str(Path(INSIDE_CTL) / "proxy.sock") if netns else None,
             "job": job,
         }
@@ -1001,7 +1016,7 @@ def inner(config: dict[str, Any], command: list[str]) -> int:
     for number in FORWARDED:
         signal.signal(number, signal.SIG_DFL)
     apply_seccomp()
-    apply_landlock(config["read"], config["write"], config["sockdirs"], config["tcp_ports"])
+    apply_landlock(config["read"], config["write"], config["sockdirs"], config["tcp_ports"], config["local_ports"])
     if config["relay"]:
         if os.fork() == 0:
             _relay(config["relay"])
