@@ -35,7 +35,13 @@ As enforced on Linux; on macOS, `srt` enforces the same policy for files and net
 
 The workspace is the `-w` folder, else `workspace` from the configuration, else the current directory. It cannot be your home directory or above it. The session starts in the current directory when that is inside the workspace, otherwise in the workspace.
 
-A known agent starts with its own approval prompts and sandbox off: `--permission-mode bypassPermissions` for Claude Code, `--dangerously-bypass-approvals-and-sandbox` for Codex, `--standalone --auto` for OpenCode. `--ask` keeps them on.
+A known agent started by `agent-sandbox` gets its own approval prompts and sandbox turned off: `--permission-mode bypassPermissions` for Claude Code, `--dangerously-bypass-approvals-and-sandbox` for Codex, `--auto` for OpenCode. `--ask` keeps them on.
+
+However it is started inside (by you, a shell or a toolkit), Codex runs without its shared background server (`--no-daemon`) and with the workspace's projects trusted for the session, because it cannot save that decision; OpenCode runs with a private server (`--standalone`), not the shared one outside. Read-only wrappers first on `PATH` add these. If your shell's startup files put another folder first, add this as their last line so a shell inside finds the wrappers:
+
+```sh
+[ -n "$AGENT_SANDBOX_BIN" ] && PATH="$AGENT_SANDBOX_BIN:$PATH"
+```
 
 ## Configuration
 

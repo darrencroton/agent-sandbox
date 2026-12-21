@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -40,10 +41,14 @@ STATE = Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state").expanduser() 
 # Per agent: the domains it needs; its writable state; the configuration and
 # installed code inside that state which stays read-only; the same for a
 # project (at the workspace and each repository's root); the API-key variables
-# it may read; and the arguments that turn its own approval prompts and
-# sandbox off, after the command or after the subcommand `auto_after` names.
-# A trailing `/` marks a directory. `loopback`: it needs local TCP. Each
-# applies when its command is on PATH, or as `agents` says.
+# it may read; the arguments it always runs with inside (`always`, added by a
+# wrapper first on PATH, so also when a shell or a toolkit starts it: no
+# shared server outside) and those that turn its own approval prompts and
+# sandbox off (`auto`, unless --ask), placed after the command or after the
+# subcommand `auto_after` names. `trust`: it is told the workspace's projects
+# are trusted, a decision it cannot save inside. A trailing `/` marks a
+# directory. `loopback`: it needs local TCP. Each applies when its command is
+# on PATH, or as `agents` says.
 AGENTS: dict[str, dict[str, Any]] = {
     "claude": {
         "domains": ["api.anthropic.com", "platform.claude.com"],
@@ -82,7 +87,10 @@ AGENTS: dict[str, dict[str, Any]] = {
         ],
         "project": [".codex/"],
         "keys": ["OPENAI_API_KEY", "CODEX_API_KEY"],
+        "hidden": ["~/.codex/app-server-control"],  # the shared server's socket link: it runs outside
+        "always": ["--no-daemon"],
         "auto": ["--dangerously-bypass-approvals-and-sandbox"],
+        "trust": True,
         "env": {},
     },
     "opencode": {
@@ -93,7 +101,8 @@ AGENTS: dict[str, dict[str, Any]] = {
         "keys": [],
         "hidden": ["~/.local/state/opencode/service.json"],  # the shared server's key: it runs outside
         # A private server, not the shared background one outside; reached over loopback.
-        "auto": ["--standalone", "--auto"],
+        "always": ["--standalone"],
+        "auto": ["--auto"],
         "auto_after": ["run"],
         "loopback": True,
         "env": {},
@@ -368,9 +377,11 @@ def host_code(agents: list[str], command: list[str]) -> list[str]:
     return out
 
 
-def command_line(command: list[str], agents: list[str], ask: bool) -> tuple[list[str], dict[str, str]]:
-    """COMMAND with a known agent's approval-off arguments, and the
-    environment every known agent wants."""
+def command_line(
+    command: list[str], agents: list[str], ask: bool, trusted: list[str] = ()
+) -> tuple[list[str], dict[str, str]]:
+    """COMMAND with a known agent's arguments, and the environment every
+    known agent wants."""
     env: dict[str, str] = {}
     for name in agents:
         env.update(AGENTS[name]["env"])
@@ -381,6 +392,37 @@ def command_line(command: list[str], agents: list[str], ask: bool) -> tuple[list
         at = 2 if command[1:2] and command[1] in agent.get("auto_after", ()) else 1
         command = [*command[:at], *agent["auto"], *command[at:]]
     return command, env
+
+
+def write_wrappers(directory: Path, agents: list[str]) -> None:
+    """A wrapper per agent with `always` arguments, run in its place inside
+    (first on PATH): the arguments, unless already given, then the agent's
+    own. Codex's trust comes from AGENT_SANDBOX_CODEX_TRUST, set per session."""
+    directory.mkdir(exist_ok=True)
+    for name in agents:
+        agent, real = AGENTS[name], shutil.which(name)
+        if not agent.get("always") or not real:
+            continue
+        flags = " ".join(shlex.quote(a) for a in agent["always"])
+        if agent.get("trust"):
+            flags += ' -c "$AGENT_SANDBOX_CODEX_TRUST"'
+        lines = [
+            "#!/bin/sh",
+            f"# agent-sandbox: {name} with the arguments it needs inside the sandbox",
+            f"real={shlex.quote(os.path.realpath(real))}",
+            f'case " $* " in *" {agent["always"][0]} "*) exec "$real" "$@" ;; esac',
+            *(f'[ "$1" = {sub} ] && shift && exec "$real" {sub} {flags} "$@"' for sub in agent.get("auto_after", ())),
+            f'exec "$real" {flags} "$@"',
+        ]
+        temporary = directory / f".{name}.{os.getpid()}"
+        temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        temporary.chmod(0o755)
+        temporary.replace(directory / name)
+
+
+def codex_trust(projects: list[str]) -> str:
+    """Codex's `projects` setting marking each folder trusted, for `-c`."""
+    return "projects={" + ",".join(f'{json.dumps(p)}={{trust_level="trusted"}}' for p in dict.fromkeys(projects)) + "}"
 
 
 def withheld_env(environ: dict[str, str], agents: list[str], config: dict[str, Any]) -> list[str]:
@@ -484,6 +526,7 @@ def main(argv: list[str]) -> int:
         if LINUX:
             writable = [Path(e["path"] if isinstance(e, dict) else e) for e in policy["filesystem"]["allowWrite"]]
             ensure_exists(create, writable)
+        write_wrappers(state / "bin", agents)  # the state directory is read-only inside
         _prune(state)
         # One file per session (its pid survives the exec), so concurrent sessions cannot swap policies.
         policy_file = state / f"policy-{os.uname().nodename}-{os.getpid()}.json"
@@ -492,11 +535,18 @@ def main(argv: list[str]) -> int:
         print(f"agent-sandbox: {error}", file=sys.stderr)
         return 2
 
+    literal = [e["path"] if isinstance(e, dict) else e for e in policy["filesystem"]["allowWrite"]]
+    projects = [str(workspace), str(start), *(os.path.dirname(p) for p in literal if p.endswith("/.git"))]
     command, env = command_line(command, agents, args.ask)
+    if command[0] in AGENTS and (state / "bin" / command[0]).exists():
+        command[0] = str(state / "bin" / command[0])
     for name in withheld_env(dict(os.environ), agents, config):
         del os.environ[name]
     os.environ.update(env)
     os.environ.update(AGENT_SANDBOX_WORKSPACE=str(workspace), XDG_CACHE_HOME=str(cache))
+    bin_dir = str(state / "bin")
+    os.environ.update(AGENT_SANDBOX_BIN=bin_dir, PATH=f"{bin_dir}:{os.environ['PATH']}")
+    os.environ["AGENT_SANDBOX_CODEX_TRUST"] = codex_trust(projects)
     os.chdir(start)
     if LINUX:
         os.environ["AGENT_SANDBOX_LOG"] = str(state / "denied.log")

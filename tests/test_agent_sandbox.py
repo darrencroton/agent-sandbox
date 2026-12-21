@@ -124,14 +124,35 @@ class TestCommand(unittest.TestCase):
         cases = {
             ("claude", "-p", "x"): ["claude", "--permission-mode", "bypassPermissions"],
             ("codex", "exec", "x"): ["codex", "--dangerously-bypass-approvals-and-sandbox", "exec"],
-            ("opencode", "run", "x"): ["opencode", "run", "--standalone", "--auto", "x"],
-            ("opencode",): ["opencode", "--standalone", "--auto"],
+            ("opencode", "run", "x"): ["opencode", "run", "--auto", "x"],
+            ("opencode",): ["opencode", "--auto"],
         }
         for command, prefix in cases.items():
             with self.subTest(command=command):
                 built, _env = asb.command_line(list(command), [], ask=False)
                 self.assertEqual(built[: len(prefix)], prefix)
-        self.assertEqual(asb.command_line(["claude", "-p", "x"], [], ask=True)[0], ["claude", "-p", "x"])
+        self.assertEqual(asb.command_line(["codex"], [], ask=True)[0], ["codex"])
+        self.assertEqual(
+            asb.codex_trust(["/w", "/w", "/v"]), 'projects={"/w"={trust_level="trusted"},"/v"={trust_level="trusted"}}'
+        )
+
+    def test_wrappers_add_what_an_agent_needs_inside_unless_given(self) -> None:
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, True)
+        fake = directory / "real"
+        fake.mkdir()
+        for name in ("codex", "opencode"):
+            (fake / name).write_text('#!/bin/sh\necho "$@"\n')
+            (fake / name).chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{fake}:/usr/bin:/bin", "AGENT_SANDBOX_CODEX_TRUST": "T"}):
+            asb.write_wrappers(directory / "bin", ["codex", "opencode"])
+            run = lambda *a: subprocess.run(
+                [str(directory / "bin" / a[0]), *a[1:]], capture_output=True, text=True
+            ).stdout.strip()  # noqa: E731
+            self.assertEqual(run("codex", "exec", "x"), "--no-daemon -c T exec x")
+            self.assertEqual(run("codex", "--no-daemon", "x"), "--no-daemon x")
+            self.assertEqual(run("opencode", "run", "x"), "run --standalone x")
+            self.assertEqual(run("opencode"), "--standalone")
         self.assertEqual(asb.command_line(["make"], [], ask=False)[0], ["make"])
 
     def test_loopback_takes_consent_unless_the_sandbox_has_its_own_network(self) -> None:
